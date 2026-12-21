@@ -1,0 +1,13 @@
+#!/usr/bin/env xdg-open
+
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ORegHunt
+Comment=Offline Windows registry hive forensic parser & auditor
+Exec=ORegHunt
+Icon=/usr/share/icons/Owl.png
+Terminal=true
+Categories=OForensics;
+Keywords=ORegHunt;owlsec;forensics;registry;hive;regf;DFIR;MITRE;
+StartupNotify=true

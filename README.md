@@ -1,91 +1,89 @@
-# 🦉 ORegHunt
+<h1 align="center">🦉 ORegHunt</h1>
+
+<p align="center"><b>Offline Windows Registry Hive Hunter</b><br/>
+regf parser · key tree · values · forensic artifacts · persistence · USB · SAM · ShimCache · UserAssist · MITRE</p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Platform-Linux-0a0c10?style=flat-square"/>
-  <img src="https://img.shields.io/badge/Category-OForensics-blue?style=flat-square"/>
-  <img src="https://img.shields.io/badge/License-Source_by_2027-red?style=flat-square"/>
-  <img src="https://img.shields.io/badge/Part%20of-OwlSec%20Toolkit-7b5ea7?style=flat-square"/>
-  <img src="https://img.shields.io/badge/Version-1.0-cyan?style=flat-square"/>
+  <img src="https://img.shields.io/badge/Platform-Linux-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Category-OForensics-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/License-GPL--3.0-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Python-3.8%2B-0a0a0a?style=flat-square&labelColor=b30000"/>
+  <img src="https://img.shields.io/badge/Version-1.0-0a0a0a?style=flat-square&labelColor=b30000"/>
 </p>
 
-> **ORegHunt** — Offline Windows Registry Hive Hunter
+<p align="center"><a href="https://owlsec.org"><b>owlsec.org</b></a></p>
 
 ---
 
-> ⚠️ **AUTHORISED USE ONLY** — Use only on systems you own or have explicit written permission to test. Unauthorised use is illegal.
-
----
+> ⚠️ **AUTHORISED USE ONLY.** Analyse only hives from systems you own or are
+> explicitly permitted to assess. ORegHunt is strictly **offline and
+> read-only** — it parses hive files, it never touches a live registry.
 
 ## 📌 Overview
 
-ORegHunt is an offline forensic parser and auditor for Windows registry hives. Using a pure-standard-library regf parser, it walks the key tree, extracts forensic artifacts and runs MITRE-mapped audit rules over read-only hive files. It reports metadata only — it never extracts password hashes or decrypts LSA secrets.
+ORegHunt is an **offline Windows registry forensic tool**. Its **pure-stdlib
+regf parser** reads raw hive files (`hbin`/`nk`/`vk`/`sk`/`lf`/`lh`/`li`/`ri`/`db`
+cells), exposing a **key tree**, typed **value decoding** and a header/cell
+scan. On top of the parser sit **forensic artifact extractors** — autoruns,
+services, Winlogon, IFEO, AppInit, LSA packages, USB history, network profiles,
+UserAssist, ShimCache (AppCompatCache), ShellBags, RecentDocs, typed URLs, RDP,
+SAM users and LSA secrets — and a **MITRE ATT&CK-mapped audit rule engine** that
+flags persistence and tampering. Results include a **last-write timeline** and
+export to **TXT / MD / JSON / CSV / SARIF**.
 
----
+## 💭 Why I built this
+
+Registry triage on Linux usually means shipping hives to a Windows box or
+wrangling heavyweight libraries. I wanted a single-file-grade, pure-stdlib regf
+parser that runs anywhere, understands the cell structures, pulls the artifacts
+that matter for DFIR (persistence, execution, USB, accounts), maps them to
+ATT&CK, and emits a timeline and SARIF — entirely offline and read-only.
 
 ## ✨ Features
 
-- Pure-stdlib regf/hbin parser for raw hive files
-- Key-tree printing, single-key dumps and value inspection
-- Artifact extractors (autoruns, services, USB, UserAssist, ShimCache, ShellBags and more)
-- MITRE-mapped forensic audit with FILETIME timeline and date filtering
-- Deleted-cell scanning and hive header/cell information
-- TXT/MD/JSON/CSV/SARIF export with severity filtering and a synthetic self-test
+- **Parser** — pure-stdlib regf reader; key tree, typed values, header/cell and deleted-cell scan
+- **Artifacts** — autoruns, services, Winlogon, IFEO, AppInit, LSA, USB, network, UserAssist, ShimCache, ShellBags, RecentDocs, typed URLs, RDP, SAM, LSA secrets
+- **Audit** — MITRE ATT&CK-mapped rule engine for persistence and tampering
+- **Timeline** — key last-write timeline with date filters
+- **Export** — TXT / MD / JSON / CSV / SARIF, `--fail-on`
+- Interactive console TUI, a full CLI, and a synthetic-hive self-test
 
----
+## 📥 Install
 
-## ⚙️ Requirements
+```bash
+git clone https://github.com/owlsecx/ORegHunt.git
+cd ORegHunt
+pip install .           # installs the `ORegHunt` command
+# or: python3 -m oreghunt
+```
 
-- **Linux**
-- **No Python installation needed** — runs as a standalone executable
-
----
+Pure standard library — no third-party dependencies.
 
 ## 🚀 Usage
 
 ```bash
-./ORegHunt --hive SYSTEM --audit
-./ORegHunt --hive NTUSER.DAT --tree --values
-./ORegHunt --hive SOFTWARE --artifact autoruns -f json -o out.json
-./ORegHunt --help
+ORegHunt --hive NTUSER.DAT --tree --values     # key tree with values
+ORegHunt --hive SYSTEM --audit --format sarif -o out.sarif
+ORegHunt --hive SYSTEM --artifact services     # one artifact extractor
+ORegHunt --hive NTUSER.DAT --timeline --since 2023-01-01
+ORegHunt --hive SOFTWARE --info                # header / cell scan
+ORegHunt --list-artifacts
+ORegHunt --list-rules
+ORegHunt --demo                                # synthetic-hive self-test
+ORegHunt                                        # interactive console
 ```
 
----
+## 🗂️ Project layout
+
+A Python package (`oreghunt/`): `identity`, `colours`, `ui`, `config`,
+`severity`, `timeutil`, `regtypes`, `regf_parser`, `hive_detect`,
+`artifact_helpers`, `artifacts`, `rules`, `hive_builder`, `render`,
+`save_export`, `interactive`, `menu`, `demo`, `cli` and `entry_point`.
 
 ## 📦 Part of OwlSec Toolkit
 
-This tool is part of the **OwlSec** suite — a collection of 275+ security and privacy tools.
-
-🔗 [owlsec.org](https://owlsec.org)
-
----
+275+ original security and privacy tools — [owlsec.org](https://owlsec.org).
 
 ## ©️ License
 
-© 2026 Owlsec LLC. All rights reserved — source will be published by 1 January 2027.
-
-*Tools are distributed as pre-built executables until their source is published, by 1 January 2027 at the latest.*
-
----
-
-## 🔍 Verification & Transparency
-
-This tool is a pre-built executable until its source is published. These files let you see exactly what is inside it,
-without the source:
-
-- [`SBOM.cdx.json`](SBOM.cdx.json) — CycloneDX inventory: SHA-256 of this
-  binary, bundled CPython version, and every bundled library with its exact
-  version and license. Feed it to Grype, Trivy or Dependency-Track to audit
-  our dependencies for CVEs yourself.
-- [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md) — the full license text
-  of every third-party component, extracted from this binary.
-
-**No telemetry, no analytics, no licence check-in.** This tool does not phone
-home. Verify that claim yourself:
-
-```bash
-sudo strace -f -e trace=network ./ORegHunt --help   # watch every network call
-firejail --net=none ./ORegHunt --help               # deny the network entirely
-```
-
-Release signing, GPL compliance and vulnerability reporting:
-[**TRUST.md**](https://github.com/owlsecx/owl-os/blob/main/TRUST.md)
+© 2026 Khaled.s.Haddad / Owlsec LLC — [GNU GPL-3.0](LICENSE).
