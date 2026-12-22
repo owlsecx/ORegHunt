@@ -8,7 +8,7 @@ version = "1.0"
 description = "Offline Windows registry hive hunter — pure-stdlib regf parser (hbin/nk/vk/sk/lf/lh/li/ri/db) with a key tree and value decoder, forensic artifact extractors (autoruns, services, Winlogon, IFEO, AppInit, LSA, USB, network, UserAssist, ShimCache, ShellBags, RecentDocs, typed URLs, RDP, SAM users, LSA secrets), a MITRE-mapped audit rule engine, a last-write timeline and TXT/MD/JSON/CSV/SARIF export"
 readme = "README.md"
 requires-python = ">=3.8"
-license = { text = "GPL-3.0" }
+license = { text = "GPL-3.0-only" }
 authors = [{ name = "khaled.s.haddad" }]
 keywords = ["registry", "regf", "windows", "forensics", "dfir", "persistence", "shimcache", "mitre", "sarif", "owlsec"]
 classifiers = [
