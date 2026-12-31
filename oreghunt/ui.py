@@ -58,12 +58,12 @@ def progress_bar(current: int, total: int, width: int = 30, label: str = "") -> 
     return f"  {color(bar, C.CYAN)} {int(pct*100):3d}%  {color(label, C.DIM)}"
 
 def _pad(s: str, width: int) -> str:
-    """Left-justify a possibly-coloured ."""
+    """Left-justify a possibly coloured string."""
     vis = len(_strip_ansi(s))
     return s + " " * max(0, width - vis)
 
 def table(headers: List[str], rows: List[List[str]], max_col: int = 48) -> None:
-    """Render an ANSI-aware table with p."""
+    """Table whose columns fit coloured text."""
     cells = [[str(c) if len(_strip_ansi(str(c))) <= max_col
               else _strip_ansi(str(c))[:max_col - 1] + "…" for c in r] for r in rows]
     widths = [len(h) for h in headers]
@@ -84,34 +84,18 @@ def wrap_print(text: str, indent: int = 6, clr: str = C.DIM) -> None:
 
 def ask(prompt: str, default: str = "") -> str:
     suffix = f" [{default}]" if default else ""
-    try:
-        v = input(color(f"  [»] {prompt}{suffix}: ", C.CYAN)).strip()
-    except EOFError:
-        v = ""
-    return v or default
+    return input(color(f"  [»] {prompt}{suffix}: ", C.CYAN)).strip() or default
 
 def confirm(prompt: str, default: bool = False) -> bool:
     d = "Y/n" if default else "y/N"
-    try:
-        v = input(color(f"  [»] {prompt} [{d}]: ", C.YELLOW)).strip().lower()
-    except EOFError:
-        v = ""
+    v = input(color(f"  [»] {prompt} [{d}]: ", C.YELLOW)).strip().lower()
     if not v:
         return default
     return v in ("y", "yes")
 
-def menu_choice(options: Dict[str, str], prompt: str = "Choose") -> Optional[str]:
-    """Display a numbered menu and retur."""
-    for k, v in options.items():
-        print(f"  {color('['+k+']', C.GREEN)}  {color(v, C.WHITE)}")
-    print()
-    ch = input(color(f"  [»] {prompt}: ", C.CYAN)).strip().upper()
-    if ch not in options:
-        err("Invalid choice."); return None
-    return ch
 
 def spinner_run(label: str, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-    """Run fn in a worker thread while d."""
+    """Run fn in a worker thread while a spinner turns."""
     t0 = time.time()
     with cf.ThreadPoolExecutor(max_workers=1) as ex:
         fut = ex.submit(fn, *args, **kwargs)

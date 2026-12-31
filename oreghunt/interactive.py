@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .artifacts import none_found
 import re
 from datetime import datetime
 from pathlib import Path
@@ -12,7 +13,7 @@ from .demo import run_demo
 from .hive_detect import hive_summary
 from .identity import __author__, __version__, __website__
 from .regf_parser import Hive, HiveError, load_hive
-from .render import findings_summary, render_artifacts_txt, render_findings_csv, render_findings_json, render_findings_md, render_findings_sarif, render_findings_txt, render_key_dump, render_timeline_txt, render_tree
+from .render import findings_summary, render_artifacts_txt, render_findings_csv, render_findings_html, render_findings_json, render_findings_md, render_findings_sarif, render_findings_txt, render_key_dump, render_timeline_txt, render_tree
 from .rules import AUDIT_RULES, build_timeline, list_rules, run_audit
 from .save_export import offer_clipboard, offer_save
 from .severity import SEVERITIES, _SEV_RANK, sev_label
@@ -63,6 +64,8 @@ def _print_summary(s: Dict[str, Any]) -> None:
         warn(f"{len(anoms)} parser anomal{'y' if len(anoms)==1 else 'ies'}:")
         for a in anoms[:8]:
             wrap_print(a, indent=6, clr=C.ORANGE)
+        if len(anoms) > 8:
+            info(f"… {len(anoms) - 8} more, see the exported report")
 
 def _print_findings(findings: List[Dict[str, str]], limit: int = 0) -> None:
     if not findings:
@@ -94,6 +97,7 @@ def module_open() -> None:
     print_header("Open Registry Hive")
     default = CONFIG.get("last_hive", "")
     path = ask("Path to hive file (SYSTEM/SOFTWARE/SAM/SECURITY/NTUSER.DAT)", default)
+    path = path.strip("'\"")
     if not path:
         err("No path given."); return
     try:
@@ -185,13 +189,16 @@ def module_artifact() -> None:
         name = choice.lower()
     try:
         rows = spinner_run(f"Extracting {name}", run_artifact, hive, name)
-    except KeyError as e:
+    except ValueError as e:
         err(str(e)); return
     _LAST["artifacts"][name] = rows
     ok(f"{len(rows)} row(s)")
     print()
-    print(render_artifacts_txt(name, rows[: int(CONFIG.get("max_rows", 60))]))
-    if confirm("Save artifact extract?", False):
+    show = CONFIG["max_rows"]
+    print(render_artifacts_txt(name, rows[:show], none_found(hive, name), full=False))
+    if len(rows) > show:
+        info(f"Showing {show} of {len(rows)} rows; saving keeps all rows and columns.")
+    if rows and confirm("Save artifact extract?", False):
         offer_save(render_artifacts_txt(name, rows),
                    f"oreghunt-{name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.csv",
                    ask_first=False)
@@ -203,6 +210,7 @@ def module_audit() -> None:
         return
     floor = ask("Minimum severity", CONFIG.get("min_severity", "info"))
     if floor not in _SEV_RANK:
+        warn(f"No such severity: {floor} — everything is shown.")
         floor = "info"
 
     def work() -> Tuple[Dict[str, List[Dict[str, Any]]], List[Dict[str, str]]]:
@@ -229,13 +237,18 @@ def module_timeline() -> None:
     except ValueError:
         n = 60
     pf = ask("Path filter (substring, blank=all)", "")
-    since_s = ask("Since (YYYY-MM-DD, blank=none)", "")
-    until_s = ask("Until (YYYY-MM-DD, blank=none)", "")
-    rows = spinner_run("Building timeline", build_timeline, hive, n,
-                       parse_user_date(since_s), parse_user_date(until_s), pf)
+    try:
+        since = parse_user_date(ask("Since (YYYY-MM-DD, blank=none)", ""))
+        until = parse_user_date(ask("Until (YYYY-MM-DD, blank=none)", ""), end=True)
+    except ValueError as e:
+        err(str(e)); return
+    found = spinner_run("Building timeline", build_timeline, hive, 0, since, until, pf)
+    rows = found[:n]
     text = render_timeline_txt(rows)
     print()
     print(text)
+    if len(found) > n:
+        info(f"Showing the newest {n:,} of {len(found):,} keys.")
     if confirm("Save timeline?", False):
         offer_save(text, f"oreghunt-timeline-{datetime.now().strftime('%Y%m%d-%H%M%S')}.txt",
                    ask_first=False)
@@ -258,6 +271,7 @@ def module_export(auto: bool = False) -> None:
     print(f"  {color('[3]', C.GREEN)}  JSON")
     print(f"  {color('[4]', C.GREEN)}  CSV")
     print(f"  {color('[5]', C.GREEN)}  SARIF 2.1.0")
+    print(f"  {color('[6]', C.GREEN)}  HTML")
     fmt = ask("Format", "1")
     summary = _LAST.get("summary") or hive_summary(hive)
     if fmt == "2":
@@ -268,12 +282,14 @@ def module_export(auto: bool = False) -> None:
         data, ext = render_findings_csv(findings), ".csv"
     elif fmt == "5":
         data, ext = render_findings_sarif(hive, findings), ".sarif.json"
+    elif fmt == "6":
+        data, ext = render_findings_html(hive, findings, summary, _LAST.get("artifacts")), ".html"
     else:
         data, ext = render_findings_txt(hive, findings, summary), ".txt"
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     base = f"oreghunt-audit-{Path(hive.source).stem}-{ts}{ext}"
     offer_save(data, base, ask_first=not auto)
-    offer_clipboard(data if len(data) < 200_000 else data[:200_000])
+    offer_clipboard(data)
 
 def module_demo() -> None:
     print_header("Self-Test (synthetic hive)")
@@ -293,11 +309,17 @@ def module_settings() -> None:
     if not confirm("Edit settings?", False):
         return
     CONFIG["save_dir"] = ask("save_dir", CONFIG["save_dir"])
-    CONFIG["tree_depth"] = int(ask("tree_depth", str(CONFIG["tree_depth"])) or CONFIG["tree_depth"])
-    CONFIG["tree_max_keys"] = int(ask("tree_max_keys", str(CONFIG["tree_max_keys"])) or CONFIG["tree_max_keys"])
-    CONFIG["timeline_limit"] = int(ask("timeline_limit", str(CONFIG["timeline_limit"])) or CONFIG["timeline_limit"])
-    CONFIG["min_severity"] = ask("min_severity", CONFIG["min_severity"])
-    CONFIG["max_rows"] = int(ask("max_rows", str(CONFIG["max_rows"])) or CONFIG["max_rows"])
+    for key in ("tree_depth", "tree_max_keys", "timeline_limit", "max_rows"):
+        text = ask(key, str(CONFIG[key]))
+        if text.isdigit() and int(text) > 0:
+            CONFIG[key] = int(text)
+        else:
+            err(f"{key} must be a whole number from 1; {CONFIG[key]} stays.")
+    floor = ask("min_severity", CONFIG["min_severity"])
+    if floor in _SEV_RANK:
+        CONFIG["min_severity"] = floor
+    else:
+        err(f"No such severity: {floor}; {CONFIG['min_severity']} stays.")
     CONFIG["show_guidance"] = confirm("show_guidance", CONFIG["show_guidance"])
     CONFIG["clipboard"] = confirm("clipboard", CONFIG["clipboard"])
     if save_config(CONFIG):

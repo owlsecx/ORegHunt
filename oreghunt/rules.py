@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from .hive_detect import detect_hive_type
+import re
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -24,13 +26,11 @@ def rule_run_keys(hive: Hive, arts: Dict[str, List[Dict[str, Any]]]) -> List[Dic
         data = str(r.get("data", ""))
         loc = r.get("location", r.get("key", ""))
         sev = r.get("severity", "info")
-        if sev == "info":
-            sev = "low"
         title = "Autorun entry: " + str(r.get("value", ""))
         guide = ("Verify the binary hash/reputation, check code-signing, and correlate "
                  "with Prefetch/Amcache/ShimCache. Confirm the publisher expected this Run key.")
         out.append(_rule("RUN-001", title, sev, "autoruns",
-                         f"{loc} → {r.get('value')} = {data}", guide,
+                         f"{loc} → {r.get('value')} = {data}" + (f" ({r['flag']})" if r.get("flag") else ""), guide,
                          "T1547.001", r.get("key", ""), str(r.get("value", "")),
                          data, r.get("timestamp", "")))
     return out
@@ -39,13 +39,13 @@ def rule_suspicious_services(hive: Hive, arts: Dict[str, List[Dict[str, Any]]]) 
     out = []
     for r in arts.get("services", []):
         sev = r.get("severity", "info")
-        if sev == "info":
+        if sev in ("info", "low"):
             continue
         start = r.get("start")
         start_s = {0: "Boot", 1: "System", 2: "Auto", 3: "Manual", 4: "Disabled"}.get(start, str(start))
         out.append(_rule("SVC-001", f"Service of interest: {r.get('name')}",
                          sev, "services",
-                         f"Start={start_s} ImagePath={r.get('image')} ({r.get('flag','')})",
+                         f"Start={start_s} ImagePath={r.get('image')} ServiceDll={r.get('dll') or '-'} ({r.get('flag','')})",
                          "Inspect the ImagePath binary, service DLL (Parameters\\ServiceDll), "
                          "and recent modifications. Compare against a known-good baseline.",
                          "T1543.003", r.get("key", ""), "ImagePath",
@@ -63,7 +63,7 @@ def rule_winlogon(hive: Hive, arts: Dict[str, List[Dict[str, Any]]]) -> List[Dic
             sev = "info"
         out.append(_rule("WLG-001", f"Winlogon {r.get('value')}",
                          sev, "winlogon",
-                         f"{r.get('value')} = {r.get('data')}",
+                         f"{r.get('value')} = {r.get('data')}" + (f" ({r['flag']})" if r.get("flag") else ""),
                          "Expected Shell is explorer.exe and Userinit ends with userinit.exe. "
                          "Any appended binary is classic persistence (T1547.004).",
                          "T1547.004", r.get("key", ""), str(r.get("value", "")),
@@ -104,7 +104,7 @@ def rule_lsa(hive: Hive, arts: Dict[str, List[Dict[str, Any]]]) -> List[Dict[str
     for r in arts.get("lsa_packages", []):
         out.append(_rule("LSA-001", f"LSA package: {r.get('value')}",
                          r.get("severity", "info"), "lsa_packages",
-                         str(r.get("data", "")),
+                         str(r.get("data", "")) + (f" ({r['flag']})" if r.get("flag") else ""),
                          "Compare Authentication/Security/Notification Packages against a "
                          "baseline. Unauthorized packages = T1547.002 / T1547.005.",
                          "T1547.002", r.get("key", ""), str(r.get("value", "")),
@@ -112,7 +112,7 @@ def rule_lsa(hive: Hive, arts: Dict[str, List[Dict[str, Any]]]) -> List[Dict[str
     for r in arts.get("lsa_secrets", []):
         if r.get("artifact") == "lsa_secrets" and r.get("present"):
             out.append(_rule("LSA-002", f"LSA Secrets key present ({r.get('count')} entries)",
-                             "medium", "lsa_secrets",
+                             "info", "lsa_secrets",
                              f"Names: {r.get('names', '')}",
                              "ORegHunt only flags presence. Use a dedicated, authorized "
                              "credential-recovery workflow if decryption is required — "
@@ -156,8 +156,6 @@ def rule_userassist(hive: Hive, arts: Dict[str, List[Dict[str, Any]]]) -> List[D
         sev = r.get("severity", "info")
         if sev == "info" and not (looks_path(str(r.get("name", ""))) or str(r.get("name","")).endswith(".exe")):
             continue
-        if sev == "info":
-            sev = "low"
         out.append(_rule("UA-001", f"UserAssist: {r.get('name')}",
                          sev, "userassist",
                          f"run_count={r.get('run_count')} last_run={r.get('last_run')}",
@@ -179,7 +177,7 @@ def rule_shimcache(hive: Hive, arts: Dict[str, List[Dict[str, Any]]]) -> List[Di
                      "ShimCache records path + last-modified (not always execution). "
                      "Prioritize entries under Temp/Users/Public and LOLBins.",
                      "T1204.002", items[0].get("key", ""), "", "", ""))
-    for r in sus[:40]:
+    for r in sus:
         out.append(_rule("SHIM-002", f"Suspicious ShimCache path: {r.get('path')}",
                          r.get("severity", "medium"), "shimcache",
                          f"last_modified={r.get('last_modified')} format={r.get('format')}",
@@ -201,7 +199,7 @@ def rule_sam(hive: Hive, arts: Dict[str, List[Dict[str, Any]]]) -> List[Dict[str
                      "T1087.001", users[0].get("key", ""), "", "", ""))
     for u in users:
         flags = str(u.get("flag_names", ""))
-        if "PasswordNotRequired" in flags:
+        if "PasswordNotRequired" in flags and "Disabled" not in flags:
             out.append(_rule("SAM-002", f"Account password not required: {u.get('name')}",
                              "high", "sam", flags,
                              "Enable password requirement / disable the account.",
@@ -251,7 +249,7 @@ def rule_typed(hive: Hive, arts: Dict[str, List[Dict[str, Any]]]) -> List[Dict[s
                          f"{r.get('key')} / {r.get('value')}",
                          "TypedURLs/TypedPaths/RunMRU show investigator-relevant user activity. "
                          "Capture browser history and DNS for the same window.",
-                         "T1185", r.get("key", ""), str(r.get("value", "")),
+                         "T1204", r.get("key", ""), str(r.get("value", "")),
                          str(r.get("data", "")), r.get("timestamp", "")))
     return out
 
@@ -326,12 +324,10 @@ def rule_software(hive: Hive, arts: Dict[str, List[Dict[str, Any]]]) -> List[Dic
                      ", ".join(str(s.get("name", "")) for s in sw[:10]),
                      "Inventory for vulnerable / unauthorized software discovery (T1518).",
                      "T1518", "", "", "", ""))
-    suspicious_names = ("psexec", "mimikatz", "procdump", "lazagne", "rubeus",
-                        "cobalt", "beacon", "meterpreter", "nc.exe", "ncat",
-                        "tor browser", "teamviewer", "anydesk", "rustdesk")
+    known = re.compile(r"\b(psexec|mimikatz|procdump|lazagne|rubeus|cobalt ?strike|meterpreter|nc\.exe|netcat|ncat|tor browser|teamviewer|anydesk|rustdesk)\b")
     for s in sw:
         name = str(s.get("name", "")).lower()
-        if any(x in name for x in suspicious_names):
+        if known.search(name):
             out.append(_rule("SW-002", f"Potentially dual-use software: {s.get('name')}",
                              "medium", "software",
                              f"ver={s.get('version')} pub={s.get('publisher')} loc={s.get('location')}",
@@ -355,40 +351,41 @@ def rule_anomalies(hive: Hive, arts: Dict[str, List[Dict[str, Any]]]) -> List[Di
                          f"stored=0x{hive.checksum:08x} calc=0x{hive.checksum_calc:08x}",
                          "May indicate truncation, carving, or tampering of the regf header.",
                          "T1083", hive.source, "", "", ""))
-    if hive.anomalies:
-        out.append(_rule("PAR-003", f"Parser anomalies recorded: {len(hive.anomalies)}",
+    if detect_hive_type(hive) == "UNKNOWN":
+        out.append(_rule("PAR-004", "Type of the hive not recognised, almost nothing could be judged",
+                         "medium", "parser", "Its keys are those of no hive this tool knows: SYSTEM, SOFTWARE, SAM, SECURITY, NTUSER.DAT, UsrClass.dat.",
+                         "Use the key tree and the timeline.", "", hive.source))
+    others = [x for x in hive.anomalies if "checksum mismatch" not in x and "hive is dirty" not in x]
+    if others:
+        out.append(_rule("PAR-003", f"Parser anomalies recorded: {len(others)}",
                          "low", "parser",
-                         "; ".join(hive.anomalies[:5]),
+                         "; ".join(others[:5]),
                          "Review anomalies list in the report. Findings from corrupt regions "
                          "may be incomplete.",
                          "T1083", hive.source, "", "", ""))
     return out
 
+_HOT = re.compile(r"(?:\\currentversion\\(?:run|runonce|runonceex|winlogon)|\\image file execution options\\[^\\]+|\\command processor|^controlset\d+\\services\\[^\\]+)$", re.I)
+
 def rule_timeline_hot(hive: Hive, arts: Dict[str, List[Dict[str, Any]]]) -> List[Dict[str, str]]:
-    """Flag keys under persistence paths."""
-    out = []
+    """Keys for persistence that were written shortly before the hive was."""
     hive_ts = filetime_to_dt(hive.last_written)
     if hive_ts is None:
-        return out
-    window = timedelta(days=7)
-    hot_paths = ("\\run", "\\runonce", "\\services\\", "\\winlogon",
-                 "\\image file execution options", "\\appinit", "\\command processor")
-    count = 0
-    for k, _d in hive.walk(max_keys=50_000):
-        p = k.path.lower()
-        if not any(h in p for h in hot_paths):
-            continue
+        return []
+    hot = []
+    for k, _d in hive.walk():
         kt = filetime_to_dt(k.last_written)
-        if kt is None:
-            continue
-        if hive_ts - kt <= window and kt <= hive_ts + timedelta(days=1):
-            count += 1
-            if count <= 25:
-                out.append(_rule("TL-001", f"Recently written persistence key: {k.path}",
-                                 "medium", "timeline",
-                                 f"last_write={k.timestamp} hive_stamp={filetime_str(hive.last_written)}",
-                                 "Key was modified within 7 days of the hive stamp — prioritize.",
-                                 "T1112", k.path, "", "", k.timestamp))
+        if kt and _HOT.search(k.path) and hive_ts - timedelta(days=7) <= kt <= hive_ts + timedelta(days=1):
+            hot.append(k)
+    hot.sort(key=lambda k: -k.last_written)
+    # Windows and its updates write there too, so it is a place to look first, no fault
+    out = [_rule("TL-001", f"Recently written persistence key: {k.path}", "low", "timeline",
+                 f"last_write={k.timestamp} hive_stamp={filetime_str(hive.last_written)}",
+                 "Key was modified within 7 days of the hive stamp — prioritize.",
+                 "T1112", k.path, "", "", k.timestamp) for k in hot[:25]]
+    if len(hot) > 25:
+        out.append(_rule("TL-002", f"{len(hot) - 25} more persistence keys were written in that week", "low", "timeline",
+                         "Only the newest 25 are listed.", "Use the timeline with a path filter.", "T1112"))
     return out
 
 AUDIT_RULES: Dict[str, Tuple[str, RuleFn]] = {
@@ -435,6 +432,7 @@ def build_timeline(hive: Hive, limit: int = 200,
                    since: Optional[datetime] = None,
                    until: Optional[datetime] = None,
                    path_filter: str = "") -> List[Dict[str, str]]:
+    """Newest first; limit 0 gives all of them."""
     rows: List[Dict[str, str]] = []
     pf = path_filter.lower()
     for k, _d in hive.walk():
@@ -451,5 +449,5 @@ def build_timeline(hive: Hive, limit: int = 200,
             continue
         rows.append({"timestamp": filetime_str(k.last_written), "filetime": str(k.last_written),
                      "key": k.path, "subkeys": str(k.n_subkeys), "values": str(k.n_values)})
-    rows.sort(key=lambda r: r["filetime"], reverse=True)
-    return rows[:limit]
+    rows.sort(key=lambda r: int(r["filetime"]), reverse=True)
+    return rows[:limit] if limit else rows

@@ -1,33 +1,27 @@
 from __future__ import annotations
 
+import os
 import sys
-import traceback
 
 from .cli import cli_main
 from .colours import C, color
+from .config import CONFIG_PROBLEMS
+from .interrupt import single_interrupt
 from .menu import main_menu
-from .regf_parser import HiveError
 
 def main() -> None:
-    if len(sys.argv) > 1:
-        try:
+    single_interrupt()
+    try:
+        if len(sys.argv) > 1:
             sys.exit(cli_main())
-        except KeyboardInterrupt:
-            print("\n[!] Interrupted.", file=sys.stderr)
-            sys.exit(130)
-        except HiveError as e:
-            print(f"[ERROR] {e}", file=sys.stderr)
-            sys.exit(1)
-    else:
-        try:
-            main_menu()
-        except KeyboardInterrupt:
-            print(color("\n\n  [!] Interrupted. Goodbye!\n", C.YELLOW))
-            sys.exit(0)
-        except EOFError:
-            print(color("\n\n  [✔] Goodbye! — owlsec.org\n", C.GREEN))
-            sys.exit(0)
-        except Exception as e:
-            print(color(f"\n  [✘] Fatal error: {e}", C.RED))
-            traceback.print_exc()
-            sys.exit(1)
+        for problem in CONFIG_PROBLEMS:
+            print(f"[!] {problem}", file=sys.stderr)
+        main_menu()
+    except EOFError:
+        print()
+    except KeyboardInterrupt:
+        print(color("\n\n  [!] Interrupted. Goodbye!\n", C.YELLOW), file=sys.stderr)
+        sys.exit(130)
+    except BrokenPipeError:                     # "ORegHunt --hive FILE | head"
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)

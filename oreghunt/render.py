@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import csv
+import html
 import io
 import json
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 from .hive_detect import hive_summary
+from .htmlkit import html_chip, html_page, html_search, html_table, html_tiles
 from .identity import __author__, __version__, __website__
 from .regf_parser import Hive, RegKey, hexdump
 from .regtypes import REG_BINARY
@@ -21,8 +25,6 @@ def render_tree(hive: Hive, start: Optional[RegKey] = None, max_depth: int = 3,
 
     def walk(k: RegKey, prefix: str, depth: int, is_last: bool) -> None:
         nonlocal count
-        if count >= max_keys:
-            return
         count += 1
         branch = "└── " if is_last else "├── "
         ts = k.timestamp
@@ -52,6 +54,9 @@ def render_tree(hive: Hive, start: Optional[RegKey] = None, max_depth: int = 3,
     lines.append(root.name or "(root)")
     kids = root.subkeys()
     for i, c in enumerate(kids):
+        if count >= max_keys:
+            lines.append("└── … (truncated)")
+            break
         walk(c, "", 1, i == len(kids) - 1)
     return "\n".join(lines)
 
@@ -131,14 +136,21 @@ def render_findings_txt(hive: Hive, findings: List[Dict[str, str]],
     lines.append("End of report.")
     return "\n".join(lines)
 
+def _md(text: Any) -> str:
+    """Text of a hive must not become a link, a picture or a heading."""
+    return re.sub(r"([\\`|<>\[\]!*_#])", r"\\\1", str(text)).replace("\n", " ")
+
+def _code(text: Any) -> str:
+    return str(text).replace("`", "'").replace("\n", " ")
+
 def render_findings_md(hive: Hive, findings: List[Dict[str, str]],
                        summary: Optional[Dict[str, Any]] = None) -> str:
     lines = [
-        f"# ORegHunt Audit — `{Path(hive.source).name}`",
+        f"# ORegHunt Audit — `{_code(Path(hive.source).name)}`",
         "",
         f"- **Tool**: ORegHunt {__version__}",
         f"- **Generated**: {stamp(utc=True)} UTC",
-        f"- **Source**: `{hive.source}`",
+        f"- **Source**: `{_code(hive.source)}`",
     ]
     if summary:
         lines.append(f"- **Hive type**: {summary.get('type')}")
@@ -148,24 +160,26 @@ def render_findings_md(hive: Hive, findings: List[Dict[str, str]],
               "| Severity | Count |", "|---|---|"]
     for s in SEVERITIES:
         lines.append(f"| {s} | {counts[s]} |")
+    if hive.anomalies:
+        lines += ["", "## Not read or odd", ""] + [f"- {_md(x)}" for x in hive.anomalies]
     lines += ["", "## Findings", ""]
     for i, f in enumerate(findings, 1):
-        lines.append(f"### {i}. [{f['severity'].upper()}] {f['title']}")
+        lines.append(f"### {i}. [{f['severity'].upper()}] {_md(f['title'])}")
         lines.append("")
         lines.append(f"- **Rule**: `{f['rule']}`")
         if f.get("technique"):
             lines.append(f"- **ATT&CK**: {f['technique']} — {f.get('technique_name')} "
                          f"({f.get('tactic')})")
         if f.get("key"):
-            lines.append(f"- **Key**: `{f['key']}`")
+            lines.append(f"- **Key**: `{_code(f['key'])}`")
         if f.get("value"):
-            lines.append(f"- **Value**: `{f['value']}`")
+            lines.append(f"- **Value**: `{_code(f['value'])}`")
         if f.get("data"):
-            lines.append(f"- **Data**: `{f['data']}`")
+            lines.append(f"- **Data**: `{_code(f['data'])}`")
         if f.get("timestamp"):
             lines.append(f"- **Timestamp**: {f['timestamp']}")
         if f.get("detail"):
-            lines.append(f"- **Detail**: {f['detail']}")
+            lines.append(f"- **Detail**: {_md(f['detail'])}")
         if f.get("guidance"):
             lines.append(f"- **Guidance**: {f['guidance']}")
         lines.append("")
@@ -193,11 +207,11 @@ def render_findings_csv(findings: List[Dict[str, str]]) -> str:
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()
     for f in findings:
-        w.writerow(f)
+        w.writerow({k: cell(v) for k, v in f.items()})
     return buf.getvalue()
 
 def render_findings_sarif(hive: Hive, findings: List[Dict[str, str]]) -> str:
-    """SARIF 2."""
+    """SARIF 2.1.0."""
     rules = {}
     for f in findings:
         rid = f["rule"]
@@ -220,10 +234,8 @@ def render_findings_sarif(hive: Hive, findings: List[Dict[str, str]]) -> str:
             "level": level_map.get(f["severity"], "note"),
             "message": {"text": f["title"] + ((" — " + f["detail"]) if f.get("detail") else "")},
             "locations": [{
-                "physicalLocation": {
-                    "artifactLocation": {"uri": Path(hive.source).name},
-                    "region": {"snippet": {"text": f.get("key", "")}},
-                }
+                "physicalLocation": {"artifactLocation": {"uri": quote(Path(hive.source).name)}},
+                **({"logicalLocations": [{"fullyQualifiedName": f["key"]}]} if f.get("key") else {}),
             }],
             "properties": {
                 "severity": f["severity"], "artifact": f.get("artifact"),
@@ -249,15 +261,48 @@ def render_findings_sarif(hive: Hive, findings: List[Dict[str, str]]) -> str:
     }
     return json.dumps(sarif, indent=2)
 
+def render_findings_html(hive: Hive, findings: List[Dict[str, str]], summary: Optional[Dict[str, Any]] = None,
+                         artifacts: Optional[Dict[str, List[Dict[str, Any]]]] = None) -> str:
+    """Self-contained page; everything from the hive is escaped."""
+    summary, counts = summary or hive_summary(hive), findings_summary(findings)
+    body = html_tiles([(s.capitalize(), counts[s], "") for s in SEVERITIES])
+    if hive.anomalies:
+        body += "<h2>Not read or odd</h2><ul>" + "".join(f"<li>{html.escape(x)}</li>" for x in hive.anomalies) + "</ul>"
+    body += html_search("Filter by key, value or text…")
+    rows = [[(html_chip(f["severity"].upper(), f["severity"]), ""), f["rule"], f["title"], f["key"], f["value"], f["data"], f["detail"], f["timestamp"],
+             f"{f['technique']} {f['technique_name']}", f["guidance"]] for f in findings]
+    body += "<h2>Findings</h2>" + (html_table(["Severity", "Rule", "Finding", "Key", "Value", "Data", "Detail", "Time", "ATT&CK", "What to do"], rows, True) if rows else "<p>none</p>")
+    for name, found in (artifacts or {}).items():
+        if not found:
+            continue
+        cols = list(dict.fromkeys(k for x in found for k in x if k not in ("artifact", "raw", "preview")))
+        body += f"<h2>{html.escape(name)} ({len(found):,})</h2>" + html_table(cols, [[x.get(c, "") for c in cols] for x in found[:2000]], True)
+        if len(found) > 2000:
+            body += f"<p>{len(found) - 2000:,} more, see --artifact {html.escape(name)} --format csv</p>"
+    meta = [("Generated", stamp(utc=True) + " UTC"), ("Hive", hive.source), ("Type", summary["type"]), ("Last written", summary["last_written"]), ("Dirty", summary["dirty"])]
+    return html_page("ORegHunt", __version__, f"{__author__} · {__website__}", "Registry hive audit", meta, body)
+
+def render_info(summary: Dict[str, Any]) -> str:
+    lines = [f"{label:<11}: {summary[key]}" for label, key in (("source", "source"), ("type", "type"), ("embedded", "embedded_name"), ("version", "version"),
+             ("last_write", "last_written"), ("file_size", "file_size"), ("dirty", "dirty"), ("checksum_ok", "checksum_ok"))]
+    if summary["anomalies"]:
+        lines += ["anomalies  :"] + [f"  - {x}" for x in summary["anomalies"]]
+    return "\n".join(lines)
+
 def render_timeline_txt(rows: List[Dict[str, str]]) -> str:
     lines = ["Timestamp (UTC)          Subkeys  Values  Key", "-" * 78]
     for r in rows:
         lines.append(f"{r['timestamp']:<24} {r['subkeys']:>7}  {r['values']:>6}  {r['key']}")
     return "\n".join(lines)
 
-def render_artifacts_txt(name: str, rows: List[Dict[str, Any]]) -> str:
+def cell(value: Any) -> Any:
+    """A spreadsheet must not run what a value begins with."""
+    return "'" + value if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t") else value
+
+def render_artifacts_txt(name: str, rows: List[Dict[str, Any]], empty: str = "", full: bool = True) -> str:
+    """CSV of the rows; full=False keeps the eight most telling columns."""
     if not rows:
-        return f"(no {name} artifacts found)\n"
+        return (empty or f"(no {name} artifacts found)") + "\n"
     # collect columns
     keys: List[str] = []
     for r in rows:
@@ -266,10 +311,10 @@ def render_artifacts_txt(name: str, rows: List[Dict[str, Any]]) -> str:
                 keys.append(k)
     prefer = ["severity", "name", "path", "value", "data", "image", "timestamp", "key"]
     cols = [c for c in prefer if c in keys] + [c for c in keys if c not in prefer]
-    cols = cols[:8]
+    cols = cols if full else cols[:8]
     buf = io.StringIO()
     w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
     w.writeheader()
     for r in rows:
-        w.writerow({c: r.get(c, "") for c in cols})
+        w.writerow({c: cell(r.get(c, "")) for c in cols})
     return buf.getvalue()

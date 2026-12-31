@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from .severity import SEVERITIES
 import json
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from .ui import err
 
@@ -22,20 +23,24 @@ _DEFAULT_CONFIG: Dict[str, Any] = {
     "last_hive":       "",
 }
 
+CONFIG_PROBLEMS: List[str] = []
+
 def load_config() -> Dict[str, Any]:
     cfg = dict(_DEFAULT_CONFIG)
     try:
         if _CONFIG_FILE.exists():
-            with open(_CONFIG_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                for k, v in data.items():
-                    if k in cfg and isinstance(v, type(cfg[k])):
-                        cfg[k] = v
-                    elif k in cfg and isinstance(cfg[k], float) and isinstance(v, int):
-                        cfg[k] = float(v)
-    except (OSError, ValueError):
-        pass
+            data = json.loads(_CONFIG_FILE.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("an object with settings is expected")
+            for k, v in data.items():
+                if k not in cfg:
+                    CONFIG_PROBLEMS.append(f"unknown setting: {k}")
+                elif type(v) is not type(cfg[k]) or type(v) is int and v < 1 or k == "min_severity" and v not in SEVERITIES:
+                    CONFIG_PROBLEMS.append(f"{k}: {v!r} cannot be used, {cfg[k]!r} is")
+                else:
+                    cfg[k] = v
+    except (OSError, ValueError) as e:
+        CONFIG_PROBLEMS.append(f"{_CONFIG_FILE} not read, defaults are used: {e}")
     return cfg
 
 def save_config(cfg: Dict[str, Any]) -> bool:

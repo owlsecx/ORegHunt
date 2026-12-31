@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .artifact_helpers import ascii_from_bytes, binary_preview, looks_lolbin, looks_path, looks_suspicious_path, rot13, utf16_from_bytes
+from .artifact_helpers import ascii_from_bytes, binary_preview, judge, looks_path, rot13, utf16_from_bytes
 from .hive_detect import detect_hive_type
-from .regf_parser import Hive, RegKey, _u16, _u32, _u64, decode_utf16
+from .regf_parser import Hive, RegKey, _u16, _u32, _u64, decode_utf16, plain
 from .timeutil import filetime_str
 
 ArtifactFn = Callable[[Hive], List[Dict[str, Any]]]
@@ -46,9 +47,8 @@ def extract_autoruns(hive: Hive) -> List[Dict[str, Any]]:
         r"Microsoft\Windows\CurrentVersion\Policies\Explorer\Run",
         r"Wow6432Node\Microsoft\Windows\CurrentVersion\Run",
         r"Wow6432Node\Microsoft\Windows\CurrentVersion\RunOnce",
-        r"Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
-        r"Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
     ]
+    folders = [r"Microsoft\Windows\CurrentVersion\Explorer\Shell Folders", r"Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders"]
     rows: List[Dict[str, Any]] = []
     # SOFTWARE hive: Microsoft\… ; NTUSER: Software\Microsoft\…
     roots = []
@@ -59,15 +59,21 @@ def extract_autoruns(hive: Hive) -> List[Dict[str, Any]]:
     for prefix in roots:
         for p in paths:
             k = hive.open(prefix + p)
-            for r in _kv_rows(k, "autoruns"):
+            keys = [k] + (k.subkeys() if k and p.endswith("RunOnceEx") else [])
+            for r in [row for key in keys for row in _kv_rows(key, "autoruns")]:
                 r["location"] = p
-                data = str(r.get("data", ""))
-                if looks_suspicious_path(data) or looks_lolbin(data):
-                    r["severity"] = "high"
-                    r["flag"] = "suspicious path / LOLBin"
-                elif looks_path(data):
-                    r["severity"] = "medium"
+                sev, why = judge(str(r.get("data", "")))
+                if "\\x00" in r["value"]:
+                    sev, why = "high", "its name holds a NUL character, so regedit does not show it"
+                r["severity"], r["flag"] = sev or "low", why
                 rows.append(r)
+        for p in folders:
+            for r in _kv_rows(hive.open(prefix + p), "autoruns"):
+                # everything in this folder starts at logon
+                if r["value"].lower() in ("startup", "common startup"):
+                    usual = r["data"].lower().rstrip("\\").endswith("\\start menu\\programs\\startup")
+                    r.update(location=p, severity="info" if usual else "high", flag="" if usual else "startup folder was moved")
+                    rows.append(r)
     return rows
 
 def extract_services(hive: Hive) -> List[Dict[str, Any]]:
@@ -86,18 +92,19 @@ def extract_services(hive: Hive) -> List[Dict[str, Any]]:
         group = sk.get_str("Group")
         obj = sk.get_str("ObjectName")
         desc = sk.get_str("Description")
-        sev = "info"
-        flag = ""
-        if isinstance(start, int) and start in (0, 1, 2):  # boot/system/auto
-            if looks_suspicious_path(image) or looks_lolbin(image):
-                sev, flag = "high", "suspicious auto-start service"
-            elif image and not looks_path(image) and "\\" not in image:
-                sev, flag = "medium", "relative / short ImagePath"
-            else:
-                sev = "low"
+        params = sk.subkey("Parameters")
+        # svchost.exe only loads this library, so it is what runs
+        dll = sk.get_str("ServiceDll") or (params.get_str("ServiceDll") if params else "")
+        (sev, flag), (sev2, flag2) = judge(image), judge(dll)
+        if sev != "high" and sev2:
+            sev, flag = sev2, "ServiceDll " + flag2
+        if not sev and image and start in (0, 1, 2) and not looks_path(image) and "\\" not in image:
+            sev, flag = "medium", "ImagePath without a folder"
+        if start == 4 or not sev:                                   # 4: disabled
+            sev = "info"
         rows.append({
             "artifact": "services", "key": sk.path, "name": sk.name,
-            "display": display, "image": image, "start": start, "type": stype,
+            "display": display, "image": image, "dll": dll, "start": start, "type": stype,
             "group": group, "object": obj, "description": desc[:120] if desc else "",
             "timestamp": sk.timestamp, "severity": sev, "flag": flag,
         })
@@ -108,32 +115,40 @@ def extract_winlogon(hive: Hive) -> List[Dict[str, Any]]:
         r"Microsoft\Windows NT\CurrentVersion\Winlogon",
         r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon",
     ]
-    interesting = ("Shell", "Userinit", "Taskman", "Notify", "VmApplet",
-                   "GinaDLL", "AppSetup", "System", "UIHost", "ShellApp")
+    interesting = ("shell", "userinit", "taskman", "notify", "vmapplet",
+                   "ginadll", "appsetup", "system", "uihost", "shellapp")
     rows = []
     for p in paths:
         k = hive.open(p)
         if k is None:
             continue
         for v in k.values():
-            if v.name in interesting or not v.name:
+            low = v.name.lower()
+            if low in interesting:
                 data = v.text(300)
-                sev = "info"
-                if v.name in ("Shell", "Userinit") and looks_suspicious_path(data):
-                    sev = "critical"
-                elif v.name in ("Shell", "Userinit") and data and "explorer.exe" not in data.lower() and "userinit.exe" not in data.lower():
-                    sev = "high"
+                programs = [x.strip().strip('"').lower() for x in data.split(",") if x.strip().strip('"')]
+                usual = {"shell": r"(?:.*\\windows\\|%(?:windir|systemroot)%\\)?explorer\.exe",
+                         "userinit": r"(?:.*\\(?:windows|winnt)\\system32\\|%(?:windir|systemroot)%\\system32\\)?userinit\.exe"}.get(low)
+                sev, why = judge(data)
+                if usual and not all(re.fullmatch(usual, x) for x in programs):
+                    sev, why = "critical", "starts more than Windows' own program"
+                elif low in ("taskman", "ginadll", "appsetup") and programs:
+                    sev, why = sev or "medium", why or "normally not set"
                 rows.append({"artifact": "winlogon", "key": k.path, "value": v.display_name,
-                             "data": data, "timestamp": k.timestamp, "severity": sev})
+                             "data": data, "timestamp": k.timestamp, "severity": sev or "info", "flag": why})
         notify = k.subkey("Notify")
         for r in _subkey_rows(notify, "winlogon_notify"):
             rows.append(r)
     return rows
 
+# can be started before anyone has logged on
+_LOGON_TOOLS = {"sethc.exe", "utilman.exe", "osk.exe", "magnify.exe", "narrator.exe", "displayswitch.exe", "atbroker.exe"}
+
 def extract_ifeo(hive: Hive) -> List[Dict[str, Any]]:
     paths = [
         r"Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
         r"Software\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
+        r"Wow6432Node\Microsoft\Windows NT\CurrentVersion\Image File Execution Options",
     ]
     rows = []
     for p in paths:
@@ -145,7 +160,7 @@ def extract_ifeo(hive: Hive) -> List[Dict[str, Any]]:
             gflags = sk.get("GlobalFlag", None)
             sev = "info"
             if dbg:
-                sev = "critical" if looks_suspicious_path(dbg) or looks_lolbin(dbg) else "high"
+                sev = "critical" if judge(dbg)[0] == "high" or sk.name.lower() in _LOGON_TOOLS else "high"
             rows.append({"artifact": "ifeo", "key": sk.path, "name": sk.name,
                          "debugger": dbg, "globalflag": gflags,
                          "timestamp": sk.timestamp, "severity": sev})
@@ -165,31 +180,32 @@ def extract_appinit(hive: Hive) -> List[Dict[str, Any]]:
         dlls = k.get_str("AppInit_DLLs")
         load = k.get("LoadAppInit_DLLs", None)
         if dlls or load:
-            sev = "high" if dlls else "info"
+            sev = "high" if dlls and load != 0 else "medium" if dlls else "info"     # 0: the list is not used
             rows.append({"artifact": "appinit", "key": k.path, "value": "AppInit_DLLs",
                          "data": dlls, "load": load, "timestamp": k.timestamp,
                          "severity": sev})
     return rows
+
+# libraries that Windows itself enters there; each one sees passwords
+_LSA_OWN = {"", "msv1_0", "kerberos", "negoexts", "schannel", "wdigest", "tspkg", "pku2u", "cloudap", "livessp", "scecli", "rassfm"}
 
 def extract_lsa_packages(hive: Hive) -> List[Dict[str, Any]]:
     if detect_hive_type(hive) != "SYSTEM":
         return []
     ccs = hive.current_control_set()
     rows = []
-    k = hive.open(f"{ccs}\\Control\\Lsa")
-    if k is None:
-        return rows
-    for name in ("Authentication Packages", "Security Packages",
-                 "Notification Packages", "PackageName"):
-        v = k.value(name)
-        if v is None:
-            continue
-        data = v.text(400)
-        sev = "medium" if looks_path(data) or ".dll" in data.lower() else "info"
-        if looks_suspicious_path(data):
-            sev = "high"
-        rows.append({"artifact": "lsa_packages", "key": k.path, "value": name,
-                     "data": data, "timestamp": k.timestamp, "severity": sev})
+    for path in (f"{ccs}\\Control\\Lsa", f"{ccs}\\Control\\Lsa\\OSConfig"):
+        k = hive.open(path)
+        for name in ("Authentication Packages", "Security Packages", "Notification Packages"):
+            v = k.value(name) if k else None
+            if v is None:
+                continue
+            value = v.value()
+            parts = value if isinstance(value, list) else [str(value)]
+            odd = [x for x in parts if x.strip('"').strip().lower() not in _LSA_OWN]
+            rows.append({"artifact": "lsa_packages", "key": k.path, "value": name,
+                         "data": v.text(400), "timestamp": k.timestamp, "severity": "high" if odd else "info",
+                         "flag": "not one of Windows' own: " + ", ".join(odd) if odd else ""})
     return rows
 
 def extract_usb(hive: Hive) -> List[Dict[str, Any]]:
@@ -208,7 +224,7 @@ def extract_usb(hive: Hive) -> List[Dict[str, Any]]:
                     service = inst.get_str("Service")
                     parent = inst.get_str("ParentIdPrefix")
                     rows.append({
-                        "artifact": "usbstor", "key": inst.path,
+                        "artifact": "usbstor" if base.endswith("USBSTOR") else "usb_device", "key": inst.path,
                         "device": device.name, "instance": inst.name,
                         "friendly": friendly, "mfg": mfg, "service": service,
                         "parent": parent, "timestamp": inst.timestamp,
@@ -223,6 +239,10 @@ def extract_usb(hive: Hive) -> List[Dict[str, Any]]:
             rows.append(r)
     return rows
 
+def _signed(number: Any) -> Any:
+    """Minutes west of UTC are negative in the east."""
+    return number - (1 << 32) if isinstance(number, int) and number >= 1 << 31 else number
+
 def extract_network(hive: Hive) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     htype = detect_hive_type(hive)
@@ -236,9 +256,9 @@ def extract_network(hive: Hive) -> List[Dict[str, Any]]:
         tz = hive.open(f"{ccs}\\Control\\TimeZoneInformation")
         if tz:
             rows.append({"artifact": "timezone", "key": tz.path,
-                         "standard": tz.get_str("StandardName"),
+                         "standard": tz.get_str("TimeZoneKeyName") or tz.get_str("StandardName"),
                          "daylight": tz.get_str("DaylightName"),
-                         "bias": tz.get("Bias"),
+                         "bias": _signed(tz.get("Bias")),
                          "timestamp": tz.timestamp, "severity": "info"})
         tcp = hive.open(f"{ccs}\\Services\\Tcpip\\Parameters")
         if tcp:
@@ -292,7 +312,7 @@ def extract_software(hive: Hive) -> List[Dict[str, Any]]:
     return rows
 
 def extract_userassist(hive: Hive) -> List[Dict[str, Any]]:
-    """Decode NTUSER UserAssist entries ."""
+    """Decode NTUSER UserAssist entries."""
     if detect_hive_type(hive) != "NTUSER":
         return []
     base = hive.open(r"Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist")
@@ -312,70 +332,69 @@ def extract_userassist(hive: Hive) -> List[Dict[str, Any]]:
                 if len(raw) >= 72:
                     run_count = _u32(raw, 4)
                     last_run = filetime_str(_u64(raw, 60))
-                else:
-                    run_count = _u32(raw, 4) if len(raw) >= 8 else 0
-                    last_run = filetime_str(_u64(raw, 8)) if len(raw) >= 16 else ""
-            sev = "medium" if looks_suspicious_path(name) or looks_lolbin(name) else "info"
+                else:                               # Windows XP begins to count at 5
+                    run_count = max(0, _u32(raw, 4) - 5)
+                    last_run = filetime_str(_u64(raw, 8))
+            if name.upper().startswith("UEME_CTL"):
+                continue
+            sev = "medium" if judge(name)[0] else "info"
             rows.append({"artifact": "userassist", "key": count.path,
                          "guid": guid_key.name, "name": name, "raw_name": v.name,
                          "run_count": run_count, "last_run": last_run,
                          "timestamp": last_run or count.timestamp, "severity": sev})
     return rows
 
-def parse_appcompat_cache(raw: bytes) -> List[Dict[str, Any]]:
-    """Parse AppCompatCache / ShimCache ."""
+def _shim_entries(raw: bytes, start: int, win10: bool) -> List[Dict[str, Any]]:
+    """Windows 8 and later: one record after the other, each with a mark and its size."""
     out: List[Dict[str, Any]] = []
-    if len(raw) < 8:
-        return out
-    if raw[:4] in (b"10ts", b"00ts"):
-        pos = 0
-        while pos + 12 < len(raw):
-            if raw[pos:pos + 4] not in (b"10ts", b"00ts"):
-                pos += 4
-                continue
-            esize = _u32(raw, pos + 8)
-            if esize < 20 or esize > 0x10000 or pos + 12 + esize > len(raw) + 12:
-                pos += 4
-                continue
-            body = raw[pos + 12:pos + 12 + esize]
-            if len(body) < 14:
-                pos += 4
-                continue
-            plen = _u16(body, 0)
-            if plen == 0 or plen > len(body) - 10 or plen % 2:
-                pos += 4
-                continue
-            path = decode_utf16(body[2:2 + plen])
-            ft = _u64(body, 2 + plen + 2) if len(body) >= 2 + plen + 10 else 0
-            out.append({"path": path, "last_modified": filetime_str(ft),
-                        "format": raw[pos:pos + 4].decode("ascii", "replace")})
-            pos += 12 + esize
+    pos, mark = start, raw[start:start + 4]
+    while pos + 14 <= len(raw) and raw[pos:pos + 4] == mark:
+        size = _u32(raw, pos + 8)
+        entry = raw[pos + 12:pos + 12 + size]
+        plen = _u16(entry, 0)
+        at = 2 + plen
+        if not win10:                           # name of an app package, then two fields of flags
+            at += 2 + _u16(entry, at) + 8
+        if plen and at + 8 <= len(entry):
+            out.append({"path": decode_utf16(entry[2:2 + plen]), "last_modified": filetime_str(_u64(entry, at)),
+                        "format": "win10" if win10 else "win8" if mark == b"00ts" else "win8.1"})
+        pos += 12 + size
+    return out
+
+def _shim_table(raw: bytes, start: int, sizes: Tuple[int, int], label: str) -> List[Dict[str, Any]]:
+    """Windows 2003 to 7: a table whose records point to the paths; 64-bit ones have a gap before the pointer."""
+    out: List[Dict[str, Any]] = []
+    wide = _u16(raw, start + 2) - _u16(raw, start) == 2 and _u32(raw, start + 4) == 0
+    step = sizes[wide]
+    for i in range(min(_u32(raw, 4), (len(raw) - start) // step)):
+        e = start + i * step
+        plen, poff = _u16(raw, e), _u64(raw, e + 8) if wide else _u32(raw, e + 4)
+        if plen and poff + plen <= len(raw):
+            out.append({"path": decode_utf16(raw[poff:poff + plen]), "last_modified": filetime_str(_u64(raw, e + (16 if wide else 8))),
+                        "format": f"{label}-{'x64' if wide else 'x86'}"})
+    return out
+
+def parse_appcompat_cache(raw: bytes) -> List[Dict[str, Any]]:
+    """Parse AppCompatCache / ShimCache."""
+    out: List[Dict[str, Any]] = []
+    if len(raw) < 16:
         return out
     sig = _u32(raw, 0)
-    if sig in (0xBADC0FFE, 0xBADC0FEE):
-        nent = _u32(raw, 4) if len(raw) >= 8 else 0
-        hdr = 128
-        if len(raw) >= hdr + 48 and 0 < _u16(raw, hdr) < 520:
-            for i in range(min(nent or 1024, (len(raw) - hdr) // 48)):
-                e = hdr + i * 48
-                if e + 48 > len(raw):
-                    break
-                plen = _u16(raw, e)
-                poff = _u64(raw, e + 8)
-                ft = _u64(raw, e + 16)
-                if poff + plen <= len(raw) and 0 < plen < 520 and plen % 2 == 0:
-                    out.append({"path": decode_utf16(raw[poff:poff + plen]),
-                                "last_modified": filetime_str(ft), "format": "win7-x64"})
-            if out:
-                return out
-    if raw[:4] in (b"0.1\x00", b"1.1\x00", b"0.2\x00", b"1.2\x00"):
-        pos = 400
-        while pos + 552 <= len(raw) and len(out) < 1024:
+    if sig == 0xBADC0FEE:
+        out = _shim_table(raw, 128, (32, 48), "win7")
+    elif sig == 0xBADC0FFE:
+        out = _shim_table(raw, 8, (24, 32), "win2003")
+    elif sig == 0xDEADBEEF:
+        for pos in range(400, len(raw) - 551, 552):
             path = decode_utf16(raw[pos:pos + 528])
-            ft = _u64(raw, pos + 528)
-            if path and ("\\" in path or path.startswith("\\")):
-                out.append({"path": path, "last_modified": filetime_str(ft), "format": "xp"})
-            pos += 552
+            if path:
+                out.append({"path": path, "last_modified": filetime_str(_u64(raw, pos + 528)), "format": "xp"})
+    else:
+        for start, win10 in ((0x30, True), (0x34, True), (0x80, False)):
+            if raw[start:start + 4] in (b"10ts", b"00ts"):
+                out = _shim_entries(raw, start, win10)
+                break
+    if out:
         return out
     for s in utf16_from_bytes(raw, 6):
         if looks_path(s) or s.startswith("\\"):
@@ -400,7 +419,7 @@ def extract_shimcache(hive: Hive) -> List[Dict[str, Any]]:
             if v is None:
                 continue
             for ent in parse_appcompat_cache(v.raw()):
-                sev = "medium" if looks_suspicious_path(ent["path"]) or looks_lolbin(ent["path"]) else "info"
+                sev = "medium" if judge(ent["path"])[0] == "high" else "info"      # Windows lists its own helpers here
                 rows.append({"artifact": "shimcache", "key": path, "value": vname,
                              "path": ent["path"], "last_modified": ent["last_modified"],
                              "format": ent["format"], "timestamp": ent["last_modified"] or k.timestamp,
@@ -429,7 +448,7 @@ def extract_shellbags(hive: Hive) -> List[Dict[str, Any]]:
             continue
         stack = [k]
         seen = set()
-        while stack and len(rows) < 400:
+        while stack:
             node = stack.pop()
             if node.offset in seen:
                 continue
@@ -476,11 +495,10 @@ def extract_typed_urls(hive: Hive) -> List[Dict[str, Any]]:
         k = hive.open(p)
         for r in _kv_rows(k, art):
             data = str(r.get("data", ""))
-            if looks_suspicious_path(data) or data.lower().startswith(("http://", "ftp://", "file://")):
-                if any(x in data.lower() for x in ("pastebin", "raw.githubusercontent", "ngrok", "duckdns")):
-                    r["severity"] = "high"
-                elif looks_suspicious_path(data):
-                    r["severity"] = "medium"
+            if any(x in data.lower() for x in ("pastebin.", "raw.githubusercontent", "ngrok", "duckdns.")):
+                r["severity"] = "high"
+            elif judge(data)[0]:
+                r["severity"] = judge(data)[0]
             rows.append(r)
     return rows
 
@@ -500,7 +518,7 @@ def extract_rdp(hive: Hive) -> List[Dict[str, Any]]:
     return rows
 
 def extract_sam_users(hive: Hive) -> List[Dict[str, Any]]:
-    """SAM account metadata only — NO ha."""
+    """SAM account metadata only, no password hashes."""
     if detect_hive_type(hive) != "SAM":
         return []
     users = hive.open(r"SAM\Domains\Account\Users")
@@ -541,18 +559,15 @@ def extract_sam_users(hive: Hive) -> List[Dict[str, Any]]:
             last_logon = filetime_str(_u64(raw, 8))
             last_pwd = filetime_str(_u64(raw, 24))
             acct_expires = filetime_str(_u64(raw, 32))
-            if len(raw) >= 0x46:
-                flags = _u16(raw, 0x38) if len(raw) > 0x38 else 0
-                # try common flag offset 0x34
-                flags = _u16(raw, 0x34)
-                logon_count = _u16(raw, 0x42) if len(raw) > 0x44 else 0
+            flags = _u16(raw, 0x38)
+            logon_count = _u16(raw, 0x42)
         flag_bits = []
         for bit, label in ((0x0001, "Disabled"), (0x0002, "HomeDirRequired"),
                            (0x0004, "PasswordNotRequired"), (0x0008, "TempDuplicate"),
                            (0x0010, "NormalAccount"), (0x0040, "InterdomainTrust"),
                            (0x0080, "WorkstationTrust"), (0x0100, "ServerTrust"),
-                           (0x0200, "DontExpirePassword"), (0x0800, "AccountAutoLocked"),
-                           (0x1000, "PasswordExpired")):
+                           (0x0200, "DontExpirePassword"), (0x0400, "AccountAutoLocked"),
+                           (0x1000, "SmartcardRequired")):
             if flags & bit:
                 flag_bits.append(label)
         v = sk.value("V")
@@ -567,10 +582,8 @@ def extract_sam_users(hive: Hive) -> List[Dict[str, Any]]:
                     name = decode_utf16(vr[uoff:uoff + ulen])
             except Exception:
                 pass
-        sev = "medium" if "Disabled" not in flag_bits and rid >= 1000 else "info"
-        if "PasswordNotRequired" in flag_bits or "DontExpirePassword" in flag_bits:
-            sev = "medium"
-        if "AccountAutoLocked" in flag_bits:
+        sev = "info"
+        if "Disabled" not in flag_bits and "PasswordNotRequired" in flag_bits or "AccountAutoLocked" in flag_bits:
             sev = "high"
         rows.append({"artifact": "sam_users", "key": sk.path, "rid": rid, "name": name,
                      "flags": flags, "flag_names": ", ".join(flag_bits),
@@ -595,11 +608,11 @@ def extract_lsa_secrets(hive: Hive) -> List[Dict[str, Any]]:
     names = [sk.name for sk in secrets.subkeys()]
     rows = [{"artifact": "lsa_secrets", "key": secrets.path, "present": True,
              "count": len(names), "names": ", ".join(names[:40]),
-             "timestamp": secrets.timestamp, "severity": "medium" if names else "info",
+             "timestamp": secrets.timestamp, "severity": "info",
              "note": "presence only — ORegHunt does NOT decrypt LSA secrets"}]
-    hot = {"$MACHINE.ACC", "NL$KM", "DPAPI_SYSTEM", "DefaultPassword"}
+    # $MACHINE.ACC, NL$KM and DPAPI_SYSTEM are on every computer
     for n in names:
-        sev = "high" if n.upper() in hot or n.startswith("_SC_") else "info"
+        sev = "high" if n.lower() == "defaultpassword" else "medium" if n.upper().startswith("_SC_") else "info"
         rows.append({"artifact": "lsa_secret_name",
                      "key": secrets.path + chr(92) + n,
                      "name": n, "severity": sev,
@@ -607,141 +620,128 @@ def extract_lsa_secrets(hive: Hive) -> List[Dict[str, Any]]:
     return rows
 
 def extract_persistence_misc(hive: Hive) -> List[Dict[str, Any]]:
-    """Additional persistence locations ."""
+    """Persistence locations that Windows itself uses too: only what differs from its own entries stands out."""
     rows: List[Dict[str, Any]] = []
     htype = detect_hive_type(hive)
-    checks: List[Tuple[str, str, str]] = []  # path, artifact, technique
-    if htype in ("SOFTWARE",):
-        checks.extend([
-            (r"Microsoft\Windows NT\CurrentVersion\Windows", "appcert", "T1546.009"),
-            (r"Microsoft\Windows NT\CurrentVersion\SilentProcessExit", "silent_exit", "T1546.012"),
-            (r"Microsoft\Windows\CurrentVersion\Explorer\Browser Helper Objects", "bho", "T1176"),
-            (r"Microsoft\Office\Test\Special\Perf", "office_test", "T1137.002"),
-            (r"Microsoft\NetSh", "netsh_helper", "T1546.007"),
-            (r"Microsoft\Windows\CurrentVersion\Authentication\Credential Providers", "cred_providers", "T1547"),
-        ])
-        # Active Setup
-        for p in (r"Microsoft\Active Setup\Installed Components",
-                  r"Wow6432Node\Microsoft\Active Setup\Installed Components"):
-            k = hive.open(p)
-            if k:
-                for sk in k.subkeys():
-                    stub = sk.get_str("StubPath")
-                    if stub:
-                        sev = "high" if looks_suspicious_path(stub) or looks_lolbin(stub) else "medium"
-                        rows.append({"artifact": "active_setup", "key": sk.path,
-                                     "name": sk.get_str("DisplayName") or sk.name,
-                                     "stub": stub, "timestamp": sk.timestamp,
-                                     "severity": sev, "technique": "T1547.014"})
+
+    def add(art: str, tech: str, key: RegKey, sev: str, **more: Any) -> None:
+        rows.append({"artifact": art, "key": key.path, **more, "timestamp": key.timestamp, "severity": sev or "info", "technique": tech})
+
+    def library(data: str) -> str:
+        """Windows enters its own helper libraries without a folder."""
+        return judge(data)[0] or ("medium" if "\\" in data and not re.match(r"(?:[a-z]:\\windows|%(?:windir|systemroot)%)\\system32\\", data, re.I) else "")
+
+    def each(path: str, art: str, tech: str) -> None:
+        k = hive.open(path)
+        for sk in k.subkeys() if k else []:
+            data = " ".join(v.text(200) for v in sk.values() if v.name.lower() in ("driver", "") and v.vtype in (1, 2))
+            add(art, tech, sk, library(data) if art == "print_monitors" else "", name=sk.name, data=data)
+
+    def present(path: str, art: str, tech: str, wanted: Tuple[str, ...] = ()) -> None:
+        """Keys and values that an ordinary system does not have."""
+        k = hive.open(path)
+        for v in k.values() if k else []:
+            if v.text(300) and (not wanted or v.name.lower() in wanted):
+                add(art, tech, k, "high", value=v.display_name, data=v.text(300))
+
+    if htype == "SOFTWARE":
+        for p in ("", "Wow6432Node\\"):
+            each(p + r"Microsoft\Windows\CurrentVersion\Explorer\Browser Helper Objects", "bho", "T1176")
+            k = hive.open(p + r"Microsoft\Active Setup\Installed Components")
+            for sk in k.subkeys() if k else []:
+                stub = sk.get_str("StubPath")
+                if stub:
+                    add("active_setup", "T1547.014", sk, judge(stub)[0], name=sk.get_str("DisplayName") or sk.name, stub=stub)
+        each(r"Microsoft\Windows\CurrentVersion\Authentication\Credential Providers", "cred_providers", "T1547")
+        k = hive.open(r"Microsoft\Windows NT\CurrentVersion\SilentProcessExit")
+        for sk in k.subkeys() if k else []:
+            if sk.get_str("MonitorProcess"):
+                add("silent_exit", "T1546.012", sk, "high", name=sk.name, data=sk.get_str("MonitorProcess"))
+        k = hive.open(r"Microsoft\NetSh")
+        for v in k.values() if k else []:
+            add("netsh_helper", "T1546.007", k, library(v.text(200)), value=v.display_name, data=v.text(200))
+        present(r"Microsoft\Office Test\Special\Perf", "office_test", "T1137.002")
+        present(r"Microsoft\Command Processor", "cmd_autorun", "T1546", ("autorun",))
     if htype == "SYSTEM":
         ccs = hive.current_control_set()
-        checks.extend([
-            (f"{ccs}\\Control\\Print\\Monitors", "print_monitors", "T1547.010"),
-            (f"{ccs}\\Control\\Print\\Environments", "print_env", "T1547.012"),
-            (f"{ccs}\\Control\\Session Manager", "session_manager", "T1546"),
-            (f"{ccs}\\Control\\Lsa\\OSConfig", "lsa_osconfig", "T1547.002"),
-            (f"{ccs}\\Control\\SafeBoot", "safeboot", "T1562"),
-            (f"{ccs}\\Services\\WinSock2\\Parameters\\Protocol_Catalog9\\Catalog_Entries", "winsock", "T1546"),
-            (f"{ccs}\\Services\\WinSock2\\Parameters\\NameSpace_Catalog5\\Catalog_Entries", "winsock_ns", "T1546"),
-        ])
+        each(f"{ccs}\\Control\\Print\\Monitors", "print_monitors", "T1547.010")
+        each(f"{ccs}\\Control\\SafeBoot\\Minimal", "safeboot", "T1562")
+        k = hive.open(f"{ccs}\\Control\\Print\\Environments")
+        for env in k.subkeys() if k else []:
+            procs = env.subkey("Print Processors")
+            for sk in procs.subkeys() if procs else []:
+                add("print_env", "T1547.012", sk, library(sk.get_str("Driver")), name=sk.name, data=sk.get_str("Driver"))
+        for part in ("Protocol_Catalog9", "NameSpace_Catalog5"):
+            k = hive.open(f"{ccs}\\Services\\WinSock2\\Parameters\\{part}\\Catalog_Entries")
+            for sk in k.subkeys() if k else []:
+                item = sk.value("PackedCatalogItem")
+                data = sk.get_str("LibraryPath") or (item.raw().split(b"\0")[0].decode("latin-1") if item else "")
+                add("winsock", "T1546", sk, library(data), name=sk.name, data=plain(data))
         boot = hive.open(f"{ccs}\\Control\\Session Manager")
         if boot:
-            for vname in ("BootExecute", "SetupExecute", "Execute", "AppCertDlls"):
+            for vname, usual in (("BootExecute", {"autocheck autochk *", "autocheck autochk /k:c *"}), ("SetupExecute", set()), ("Execute", set())):
                 v = boot.value(vname)
+                value = v.value() if v else []
+                odd = [x for x in (value if isinstance(value, list) else [str(value)]) if x and x.lower() not in usual]
                 if v:
-                    data = v.text(300)
-                    sev = "high" if looks_suspicious_path(data) else ("medium" if data else "info")
-                    rows.append({"artifact": "session_manager", "key": boot.path,
-                                 "value": vname, "data": data, "timestamp": boot.timestamp,
-                                 "severity": sev, "technique": "T1546"})
+                    add("session_manager", "T1546", boot, "high" if odd else "", value=vname, data=v.text(300))
+        present(f"{ccs}\\Control\\Session Manager\\AppCertDlls", "appcert", "T1546.009")
     if htype == "NTUSER":
-        checks.extend([
-            (r"Software\Microsoft\Windows\CurrentVersion\Policies\System", "user_policies", "T1112"),
-            (r"Control Panel\Desktop", "screensaver", "T1546.002"),
-            (r"Environment", "environment", "T1574"),
-            (r"Software\Microsoft\Command Processor", "cmd_autorun", "T1546"),
-            (r"Software\Microsoft\Office\Test\Special\Perf", "office_test", "T1137.002"),
-        ])
+        present(r"Environment", "logon_script", "T1037.001", ("userinitmprlogonscript",))
+        present(r"Software\Microsoft\Command Processor", "cmd_autorun", "T1546", ("autorun",))
+        present(r"Software\Microsoft\Office Test\Special\Perf", "office_test", "T1137.002")
+        k = hive.open(r"Software\Microsoft\Windows\CurrentVersion\Policies\System")
+        for v in k.values() if k else []:
+            add("user_policies", "T1112", k, "", value=v.display_name, data=v.text(200))
         desk = hive.open(r"Control Panel\Desktop")
-        if desk:
-            scr = desk.get_str("SCRNSAVE.EXE")
-            active = desk.get_str("ScreenSaveActive")
-            if scr:
-                sev = "high" if looks_suspicious_path(scr) else "medium"
-                rows.append({"artifact": "screensaver", "key": desk.path,
-                             "value": "SCRNSAVE.EXE", "data": scr, "active": active,
-                             "timestamp": desk.timestamp, "severity": sev,
-                             "technique": "T1546.002"})
-        cmd = hive.open(r"Software\Microsoft\Command Processor")
-        if cmd:
-            ar = cmd.get_str("AutoRun")
-            if ar:
-                rows.append({"artifact": "cmd_autorun", "key": cmd.path, "value": "AutoRun",
-                             "data": ar, "timestamp": cmd.timestamp,
-                             "severity": "high", "technique": "T1546"})
-    for path, art, tech in checks:
-        k = hive.open(path)
-        if k is None:
-            continue
-        if art == "appcert":
-            v = k.value("AppCertDlls")
-            if v:
-                rows.append({"artifact": art, "key": k.path, "value": "AppCertDlls",
-                             "data": v.text(300), "timestamp": k.timestamp,
-                             "severity": "high", "technique": tech})
-            continue
-        for sk in k.subkeys() or []:
-            rows.append({"artifact": art, "key": sk.path, "name": sk.name,
-                         "timestamp": sk.timestamp, "severity": "medium",
-                         "technique": tech, "values": sk.n_values})
-        for v in k.values():
-            if v.name:
-                rows.append({"artifact": art, "key": k.path, "value": v.display_name,
-                             "data": v.text(200), "timestamp": k.timestamp,
-                             "severity": "info", "technique": tech})
+        scr = desk.get_str("SCRNSAVE.EXE") if desk else ""
+        if scr:
+            add("screensaver", "T1546.002", desk, library(scr), value="SCRNSAVE.EXE", data=scr, active=desk.get_str("ScreenSaveActive"))
     return rows
 
+# value that weakens Windows → (from which number on, or exactly this one, severity)
+_WEAK: Dict[str, Tuple[Callable[[int], bool], str]] = {
+    "enablelua": (lambda n: n == 0, "high"),
+    "consentpromptbehavioradmin": (lambda n: n == 0, "medium"),
+    "localaccounttokenfilterpolicy": (lambda n: n == 1, "medium"),
+    "tamperprotection": (lambda n: n in (0, 4), "medium"),
+}
+
 def extract_security_settings(hive: Hive) -> List[Dict[str, Any]]:
-    """Defender / firewall / audit polic."""
+    """Defender, UAC, firewall and remote desktop."""
     rows: List[Dict[str, Any]] = []
     htype = detect_hive_type(hive)
     if htype == "SOFTWARE":
-        paths = [
-            (r"Microsoft\Windows Defender", "defender"),
-            (r"Policies\Microsoft\Windows Defender", "defender_policy"),
-            (r"Microsoft\Windows\CurrentVersion\Policies\System", "uac"),
-        ]
+        paths = [(base + sub, art) for base, art in ((r"Microsoft\Windows Defender", "defender"), (r"Policies\Microsoft\Windows Defender", "defender_policy"))
+                 for sub in ("", r"\Real-Time Protection", r"\Features")] + [(r"Microsoft\Windows\CurrentVersion\Policies\System", "uac")]
         for p, art in paths:
             k = hive.open(p)
-            if k is None:
-                continue
-            for v in k.values():
-                data = v.text(200)
+            for v in k.values() if k else []:
+                number, low = v.value(), v.name.lower()
                 sev = "info"
-                n = v.name.lower()
-                if any(x in n for x in ("disable", "enable", "firewall", "antivirus",
-                                         "realtime", "tamper", "consentprompt")):
-                    sev = "medium"
-                    if any(x in n for x in ("disableantispyware", "disablerealtimemonitoring",
-                                             "tamperprotection")) and str(data) not in ("0", "0x00000000 (0)", ""):
-                        sev = "high"
+                if isinstance(number, int):
+                    if art != "uac" and low.startswith("disable") and number == 1:
+                        sev = "high" if low in ("disableantispyware", "disableantivirus", "disablerealtimemonitoring", "disablebehaviormonitoring",
+                                                "disableioavprotection", "disableonaccessprotection", "disablescriptscanning") else "medium"
+                    elif low in _WEAK and _WEAK[low][0](number):
+                        sev = _WEAK[low][1]
                 rows.append({"artifact": art, "key": k.path, "value": v.display_name,
-                             "data": data, "timestamp": k.timestamp, "severity": sev})
+                             "data": v.text(200), "timestamp": k.timestamp, "severity": sev})
     if htype == "SYSTEM":
         ccs = hive.current_control_set()
         term = hive.open(f"{ccs}\\Control\\Terminal Server")
-        if term:
-            fdeny = term.get("fDenyTSConnections", None)
+        fdeny = term.get("fDenyTSConnections", None) if term else None
+        if fdeny is not None:
             rows.append({"artifact": "rdp_config", "key": term.path,
                          "value": "fDenyTSConnections", "data": str(fdeny),
                          "enabled": fdeny == 0, "timestamp": term.timestamp,
                          "severity": "medium" if fdeny == 0 else "info"})
         fw = hive.open(f"{ccs}\\Services\\SharedAccess\\Parameters\\FirewallPolicy")
-        if fw:
-            for sk in fw.subkeys():
-                en = sk.get("EnableFirewall", sk.get("DoNotAllowExceptions", None))
-                rows.append({"artifact": "firewall", "key": sk.path, "name": sk.name,
-                             "enable": en, "timestamp": sk.timestamp, "severity": "info"})
+        for sk in fw.subkeys() if fw else []:
+            en = sk.get("EnableFirewall", None)
+            if en is not None:
+                rows.append({"artifact": "firewall", "key": sk.path, "name": sk.name, "value": "EnableFirewall", "data": str(en),
+                             "enable": en, "timestamp": sk.timestamp, "severity": "medium" if en == 0 else "info"})
     return rows
 
 ARTIFACT_REGISTRY: Dict[str, Tuple[str, ArtifactFn]] = {
@@ -766,20 +766,35 @@ ARTIFACT_REGISTRY: Dict[str, Tuple[str, ArtifactFn]] = {
     "security":        ("Defender / UAC / Firewall / RDP flags", extract_security_settings),
 }
 
+_U, _W, _S = ("NTUSER",), ("SOFTWARE", "NTUSER"), ("SYSTEM",)
+ARTIFACT_HIVES: Dict[str, Tuple[str, ...]] = {
+    "autoruns": _W, "services": _S, "winlogon": _W, "ifeo": _W, "appinit": _W, "lsa_packages": _S,
+    "usb": ("SYSTEM", "SOFTWARE"), "network": _S, "software": _W, "userassist": _U, "shimcache": _S,
+    "shellbags": ("NTUSER", "USRCLASS"), "recentdocs": _U, "typed": _U, "rdp": _U, "sam": ("SAM",),
+    "lsa_secrets": ("SECURITY",), "persistence": ("SOFTWARE", "SYSTEM", "NTUSER"), "security": ("SOFTWARE", "SYSTEM"),
+}
+
+def none_found(hive: Hive, name: str) -> str:
+    """An empty list has two reasons, and only one says something about the computer."""
+    htype = detect_hive_type(hive)
+    if htype not in ARTIFACT_HIVES[name]:
+        return f"({name}: kept in a hive of type {' or '.join(ARTIFACT_HIVES[name])}, this one is {htype})"
+    return f"(no {name} artifacts found)"
+
 def list_artifacts() -> List[Tuple[str, str]]:
     return [(k, v[0]) for k, v in ARTIFACT_REGISTRY.items()]
 
 def run_artifact(hive: Hive, name: str) -> List[Dict[str, Any]]:
     key = name.lower().strip()
     if key not in ARTIFACT_REGISTRY:
-        raise KeyError(f"unknown artifact '{name}'. Use --list-artifacts.")
-    return ARTIFACT_REGISTRY[key][1](hive)
+        raise ValueError(f"unknown artifact '{name}'. Use --list-artifacts.")
+    return plain(ARTIFACT_REGISTRY[key][1](hive))
 
 def run_all_artifacts(hive: Hive) -> Dict[str, List[Dict[str, Any]]]:
     out: Dict[str, List[Dict[str, Any]]] = {}
     for name, (_desc, fn) in ARTIFACT_REGISTRY.items():
         try:
-            out[name] = fn(hive)
+            out[name] = plain(fn(hive))
         except Exception as e:
             hive.anomaly(f"artifact '{name}' failed: {e}")
             out[name] = []

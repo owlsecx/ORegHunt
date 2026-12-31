@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import os
 import sys
 import time
-import traceback
 
 from .colours import C, clear, color, no_color, pause, terminal_width
 from .identity import __website__
@@ -19,7 +17,7 @@ _MENU_ITEMS = [
     ("5",  C.CYAN,    "Extract Artifact",    "autoruns, USB, SAM, ShimCache, …"),
     ("6",  C.MAGENTA, "Full Audit",          "all artifacts + MITRE-mapped rules"),
     ("7",  C.MAGENTA, "Timeline",            "key last-write FILETIME → UTC"),
-    ("8",  C.BLUE,    "Export Report",       "TXT / MD / JSON / CSV / SARIF"),
+    ("8",  C.BLUE,    "Export Report",       "TXT / MD / JSON / CSV / SARIF / HTML"),
     ("9",  C.BLUE,    "List Artifacts",      "extractor catalogue"),
     ("10", C.BLUE,    "List Rules",          "audit ruleset catalogue"),
     ("D",  C.YELLOW,  "Self-Test Demo",      "synthetic hive round-trip"),
@@ -55,10 +53,7 @@ def main_menu() -> None:
             print(f"  {color('['+key+']', clr):<{14 if no_color() else 23}}{color(f'{label:<20}', C.WHITE)} {desc_s}")
         print()
         print(color("─" * min(terminal_width(), 70), C.CYAN))
-        try:
-            choice = input(color("[»] Select option: ", C.YELLOW)).strip().upper()
-        except EOFError:
-            print(); return
+        choice = input(color("[»] Select option: ", C.YELLOW)).strip().upper()
         if choice == "X":
             print(color(f"\n  [✔] Goodbye! — {__website__}\n", C.GREEN))
             sys.exit(0)
@@ -70,13 +65,11 @@ def main_menu() -> None:
             except KeyboardInterrupt:
                 warn("Operation cancelled.")
             except EOFError:
-                print()
+                raise
             except HiveError as e:
                 err(str(e))
             except Exception as e:
                 err(f"{type(e).__name__}: {e}")
-                if os.environ.get("OREGHUNT_DEBUG"):
-                    traceback.print_exc()
             pause()
         else:
             err(f"Unknown option '{choice}'.")

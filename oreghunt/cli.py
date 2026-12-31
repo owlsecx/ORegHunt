@@ -1,21 +1,22 @@
 from __future__ import annotations
 
+from .save_export import write_private
 import argparse
 import csv
 import io
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
-from .artifacts import list_artifacts, run_all_artifacts, run_artifact
+from .artifacts import list_artifacts, none_found, run_all_artifacts, run_artifact
 from .colours import set_no_color
-from .config import CONFIG
+from .config import CONFIG, CONFIG_PROBLEMS
 from .demo import run_demo
 from .hive_detect import hive_summary
 from .identity import __version__, __website__
 from .regf_parser import HiveError, load_hive
-from .render import render_artifacts_txt, render_findings_csv, render_findings_json, render_findings_md, render_findings_sarif, render_findings_txt, render_key_dump, render_timeline_txt, render_tree
+from .render import cell, render_artifacts_txt, render_findings_csv, render_findings_html, render_findings_json, render_findings_md, render_findings_sarif, render_findings_txt, render_info, render_key_dump, render_timeline_txt, render_tree
 from .rules import build_timeline, list_rules, run_audit
 from .severity import SEVERITIES, _SEV_RANK, sev_at_least
 from .timeutil import parse_user_date
@@ -25,8 +26,11 @@ _EPILOG = """examples:
   ORegHunt --hive SOFTWARE --artifact autoruns -f json -o run.json
   ORegHunt --hive NTUSER.DAT --timeline --limit 100
   ORegHunt --hive SAM --artifact sam --format csv
+  ORegHunt --hive SYSTEM --audit -o report.html
   ORegHunt --demo
   ORegHunt --list-artifacts
+
+exit codes: 0 fine · 1 error · 2 --fail-on reached or wrong option · 3 self-test failed
 """
 
 def _emit(text: str, out: Optional[str]) -> int:
@@ -34,7 +38,7 @@ def _emit(text: str, out: Optional[str]) -> int:
         try:
             p = Path(out).expanduser()
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(text, encoding="utf-8")
+            write_private(p, text)
             print(f"[+] written {p} ({p.stat().st_size} bytes)", file=sys.stderr)
         except OSError as e:
             print(f"[ERROR] cannot write {out}: {e}", file=sys.stderr)
@@ -73,8 +77,8 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
                         choices=SEVERITIES, help="severity floor for audit output")
     parser.add_argument("--fail-on", metavar="SEV", default=None, choices=SEVERITIES,
                         help="exit 2 if any finding ≥ SEV")
-    parser.add_argument("--format", "-f", choices=["txt", "md", "json", "csv", "sarif"],
-                        default="txt", help="output format (default txt)")
+    parser.add_argument("--format", "-f", choices=["txt", "md", "json", "csv", "sarif", "html"],
+                        default=None, help="output format (default: from the name of -o, else txt)")
     parser.add_argument("-o", "--output", metavar="FILE", help="write output to file")
     parser.add_argument("--list-artifacts", action="store_true", help="list artifact extractors")
     parser.add_argument("--list-rules", action="store_true", help="list audit rules")
@@ -95,125 +99,100 @@ def cli_main(argv: Optional[List[str]] = None) -> int:
             print(f"{n:<6}  {d}")
         return 0
     if args.demo:
-        return run_demo(verbose=not args.no_color or sys.stderr.isatty())
+        return run_demo()
 
     if not args.hive:
         parser.error("--hive FILE is required (or use --demo / --list-artifacts / --list-rules)")
 
+    for name, value in (("--depth", args.depth), ("--limit", args.limit)):
+        if value is not None and value < 1:
+            parser.error(f"{name} must be 1 or more")
+    try:
+        since, until = parse_user_date(args.since or ""), parse_user_date(args.until or "", end=True)
+    except ValueError as e:
+        parser.error(str(e))
+    if (args.since or args.until or args.filter) and not args.timeline:
+        parser.error("--since, --until and --filter belong to --timeline")
+    fmt = args.format or {".md": "md", ".json": "json", ".csv": "csv", ".sarif": "sarif", ".html": "html", ".htm": "html"}.get(
+        Path(args.output or "").suffix.lower(), "txt")
+
+    views = [n for n in ("info", "tree", "key", "artifact", "timeline", "deleted", "audit") if getattr(args, n)]
+    if not views:
+        views = ["info", "audit"]
+    if args.fail_on and "audit" not in views:
+        views.append("audit")
+    if views == ["info", "audit"] and (fmt != "txt" or args.output):
+        views = ["audit"]                       # the report begins with the same facts
+    able = {"audit": ("txt", "md", "json", "csv", "sarif", "html"), "tree": ("txt",), "key": ("txt",), "info": ("txt", "json")}
+    for v in views:
+        if fmt not in able.get(v, ("txt", "json", "csv")):
+            parser.error(f"--{v} cannot be written as {fmt}")
+    if len(views) > 1 and fmt != "txt":
+        parser.error(f"{fmt} holds one view, not --{' and --'.join(views)}")
+    for problem in CONFIG_PROBLEMS:
+        print(f"[!] {problem}", file=sys.stderr)
+
     try:
         hive = load_hive(args.hive)
+        summary = hive_summary(hive)
     except HiveError as e:
         print(f"[ERROR] {e}", file=sys.stderr)
         return 1
-
-    summary = hive_summary(hive)
-    floor = args.min_severity or CONFIG.get("min_severity", "info")
-    rc = 0
-    out_text = ""
-
-    # Default action if nothing selected: info + short audit
-    do_audit = args.audit
-    do_tree = args.tree
-    do_key = bool(args.key)
-    do_art = bool(args.artifact)
-    do_tl = args.timeline
-    do_info = args.info
-    do_del = args.deleted
-    if not any((do_audit, do_tree, do_key, do_art, do_tl, do_info, do_del)):
-        do_info = True
-        do_audit = True
-
-    arts: Dict[str, List[Dict[str, Any]]] = {}
-    findings: List[Dict[str, str]] = []
-
-    if do_info and not (do_audit or do_art) and args.format == "txt" and not args.output:
-        # human info to stdout
-        print(f"source     : {summary['source']}")
-        print(f"type       : {summary['type']}")
-        print(f"embedded   : {summary['embedded_name']}")
-        print(f"version    : {summary['version']}")
-        print(f"last_write : {summary['last_written']}")
-        print(f"file_size  : {summary['file_size']:,}")
-        print(f"dirty      : {summary['dirty']}")
-        print(f"checksum_ok: {summary['checksum_ok']}")
-        if summary["anomalies"]:
-            print("anomalies  :")
-            for a in summary["anomalies"]:
-                print(f"  - {a}")
-
-    if do_tree:
-        depth = args.depth if args.depth is not None else int(CONFIG.get("tree_depth", 3))
-        lim = args.limit if args.limit is not None else int(CONFIG.get("tree_max_keys", 400))
-        out_text = render_tree(hive, max_depth=depth, max_keys=lim, show_values=args.values)
-        rc = _emit(out_text, args.output) or rc
-
-    if do_key:
-        k = hive.open(args.key)
-        if k is None:
-            print(f"[ERROR] key not found: {args.key}", file=sys.stderr)
-            return 1
-        out_text = render_key_dump(k)
-        rc = _emit(out_text, args.output) or rc
-
-    if do_art:
-        try:
-            rows = run_artifact(hive, args.artifact)
-        except KeyError as e:
-            print(f"[ERROR] {e}", file=sys.stderr)
-            return 1
-        arts[args.artifact] = rows
-        if args.format == "json":
-            out_text = json.dumps({"tool": "ORegHunt", "artifact": args.artifact,
-                                   "source": hive.source, "rows": rows}, indent=2, default=str)
-        elif args.format == "csv":
-            out_text = render_artifacts_txt(args.artifact, rows)
+    parts: List[str] = []
+    reached = False
+    for v in views:
+        if v == "info":
+            parts.append(json.dumps(summary, indent=2) if fmt == "json" else render_info(summary))
+        elif v == "tree":
+            parts.append(render_tree(hive, max_depth=args.depth or CONFIG["tree_depth"], max_keys=args.limit or CONFIG["tree_max_keys"], show_values=args.values))
+        elif v == "key":
+            k = hive.open(args.key)
+            if k is None:
+                print(f"[ERROR] key not found: {args.key}", file=sys.stderr)
+                return 1
+            parts.append(render_key_dump(k))
+        elif v == "artifact":
+            try:
+                rows = run_artifact(hive, args.artifact)
+            except ValueError as e:
+                print(f"[ERROR] {e}", file=sys.stderr)
+                return 1
+            none = none_found(hive, args.artifact.lower().strip())
+            if not rows and fmt != "txt":
+                print(f"[!] {none}", file=sys.stderr)
+            parts.append(json.dumps({"tool": "ORegHunt", "artifact": args.artifact, "source": hive.source, "rows": rows}, indent=2, default=str)
+                         if fmt == "json" else render_artifacts_txt(args.artifact, rows, none) if rows or fmt == "txt" else "")
+        elif v == "timeline":
+            found = build_timeline(hive, 0, since, until, args.filter)
+            rows = found[:args.limit or CONFIG["timeline_limit"]]
+            if len(rows) < len(found):
+                print(f"[!] the newest {len(rows):,} of {len(found):,} keys, see --limit", file=sys.stderr)
+            if fmt == "json":
+                parts.append(json.dumps(rows, indent=2))
+            elif fmt == "csv":
+                buf = io.StringIO()
+                w = csv.DictWriter(buf, fieldnames=["timestamp", "filetime", "key", "subkeys", "values"])
+                w.writeheader()
+                w.writerows([{k: cell(x) for k, x in row.items()} for row in rows])
+                parts.append(buf.getvalue())
+            else:
+                parts.append(render_timeline_txt(rows))
+        elif v == "deleted":
+            rows = hive.recover_deleted_keys()
+            parts.append(json.dumps(rows, indent=2) if fmt == "json" else render_artifacts_txt("deleted", rows, "(no deleted keys in the free space)"))
         else:
-            out_text = render_artifacts_txt(args.artifact, rows)
-        rc = _emit(out_text, args.output) or rc
-
-    if do_tl:
-        lim = args.limit if args.limit is not None else int(CONFIG.get("timeline_limit", 60))
-        rows = build_timeline(hive, lim, parse_user_date(args.since or ""),
-                              parse_user_date(args.until or ""), args.filter)
-        if args.format == "json":
-            out_text = json.dumps(rows, indent=2)
-        elif args.format == "csv":
-            buf = io.StringIO()
-            w = csv.DictWriter(buf, fieldnames=["timestamp", "filetime", "key", "subkeys", "values"])
-            w.writeheader(); w.writerows(rows)
-            out_text = buf.getvalue()
-        else:
-            out_text = render_timeline_txt(rows)
-        rc = _emit(out_text, args.output) or rc
-
-    if do_del:
-        rows = hive.recover_deleted_keys(200)
-        if args.format == "json":
-            out_text = json.dumps(rows, indent=2)
-        else:
-            out_text = render_artifacts_txt("deleted", rows)
-        rc = _emit(out_text, args.output) or rc
-
-    if do_audit:
-        arts = run_all_artifacts(hive)
-        findings = run_audit(hive, arts, min_severity=floor)
-        if args.format == "md":
-            out_text = render_findings_md(hive, findings, summary)
-        elif args.format == "json":
-            out_text = render_findings_json(hive, findings, summary, arts)
-        elif args.format == "csv":
-            out_text = render_findings_csv(findings)
-        elif args.format == "sarif":
-            out_text = render_findings_sarif(hive, findings)
-        else:
-            out_text = render_findings_txt(hive, findings, summary)
-        # prefer writing audit when --audit is set.
-        emit_out = args.output if not (do_tree or do_key or do_art or do_tl or do_del) else (
-            args.output if args.audit else None)
-        # Simpler: always emit audit to -o when --audit, else stdout
-        rc = _emit(out_text, args.output if args.audit or not (do_tree or do_key or do_art or do_tl) else None) or rc
-        if _fail_on_hit(findings, args.fail_on or ""):
-            print(f"[FAIL] findings at or above {args.fail_on}", file=sys.stderr)
-            rc = max(rc, 2)
-
+            arts = run_all_artifacts(hive)
+            everything = run_audit(hive, arts)
+            summary["anomalies"] = list(hive.anomalies)
+            floor = args.min_severity or CONFIG["min_severity"]
+            findings = [f for f in everything if sev_at_least(f["severity"], floor)]
+            reached = _fail_on_hit(everything, args.fail_on or "")
+            parts.append({"md": lambda: render_findings_md(hive, findings, summary), "json": lambda: render_findings_json(hive, findings, summary, arts),
+                          "csv": lambda: render_findings_csv(findings), "sarif": lambda: render_findings_sarif(hive, findings),
+                          "html": lambda: render_findings_html(hive, findings, summary, arts),
+                          "txt": lambda: render_findings_txt(hive, findings, summary)}[fmt]())
+    rc = _emit("\n\n".join(parts), args.output)
+    if reached:
+        print(f"[FAIL] findings at or above {args.fail_on}", file=sys.stderr)
+        return rc or 2
     return rc

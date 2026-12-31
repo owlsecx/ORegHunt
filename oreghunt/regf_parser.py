@@ -9,7 +9,7 @@ from .regtypes import BIG_DATA_SEGMENT, HBIN_HEADER_SIZE, MAX_LIST_DEPTH, MAX_WA
 from .timeutil import filetime_str
 
 class HiveError(Exception):
-    """Raised when a file is not a usabl."""
+    """The file is no registry hive, or cannot be read."""
 
 def _u16(b: bytes, o: int) -> int:
     return struct.unpack_from("<H", b, o)[0] if 0 <= o and o + 2 <= len(b) else 0
@@ -22,6 +22,24 @@ def _i32(b: bytes, o: int) -> int:
 
 def _u64(b: bytes, o: int) -> int:
     return struct.unpack_from("<Q", b, o)[0] if 0 <= o and o + 8 <= len(b) else 0
+
+# a hive holds what programs wrote: shown as codes, or it could steer the terminal
+_VISIBLE = {c: f"\\x{c:02x}" for c in [*range(32), *range(127, 160)] if c not in (9, 10, 13)}
+_VISIBLE.update({c: f"\\u{c:04x}" for c in [0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A), *range(0xD800, 0xE000)]})
+
+def plain(value: Any) -> Any:
+    """Text without control characters, at any depth of a row."""
+    if isinstance(value, str):
+        return value.translate(_VISIBLE)
+    if isinstance(value, dict):
+        return {k: plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [plain(v) for v in value]
+    return value
+
+def _name(raw: bytes, latin: bool) -> str:
+    """Name of a key or value. A NUL inside hides it from Windows' own tools, not from here."""
+    return plain(raw.decode("latin-1" if latin else "utf-16-le", errors="replace"))
 
 def decode_utf16(b: bytes) -> str:
     if len(b) % 2:
@@ -65,10 +83,7 @@ class RegValue:
         self.inline = bool(raw_size & 0x80000000)
         self.size = raw_size & 0x7FFFFFFF
         nb = cell[20:20 + nlen]
-        if self.flags & VK_COMP_NAME:
-            self.name = nb.decode("latin-1", errors="replace")
-        else:
-            self.name = decode_utf16(nb + b"\x00\x00")
+        self.name = _name(nb, bool(self.flags & VK_COMP_NAME))
     @property
     def type_name(self) -> str:
         return REG_TYPE_NAMES.get(self.vtype, f"0x{self.vtype:x}")
@@ -88,7 +103,7 @@ class RegKey:
     """A decoded nk record."""
     __slots__ = ("hive", "offset", "name", "flags", "last_written", "parent_off",
                  "n_subkeys", "subkeys_off", "n_values", "values_off", "sk_off",
-                 "class_off", "class_len", "_path")
+                 "class_off", "class_len", "_path", "_values")
     def __init__(self, hive: "Hive", offset: int, path: str = "") -> None:
         self.hive = hive
         self.offset = offset
@@ -107,11 +122,9 @@ class RegKey:
         nlen = _u16(cell, 72)
         self.class_len = _u16(cell, 74)
         nb = cell[76:76 + nlen]
-        if self.flags & NK_COMP_NAME:
-            self.name = nb.decode("latin-1", errors="replace")
-        else:
-            self.name = decode_utf16(nb + b"\x00\x00")
+        self.name = _name(nb, bool(self.flags & NK_COMP_NAME))
         self._path = path
+        self._values: Optional[List[RegValue]] = None
     @property
     def path(self) -> str:
         return self._path or self.name
@@ -142,6 +155,10 @@ class RegKey:
                 return k
         return None
     def values(self) -> List[RegValue]:
+        if self._values is None:
+            self._values = self._read_values()
+        return self._values
+    def _read_values(self) -> List[RegValue]:
         out: List[RegValue] = []
         if self.n_values == 0 or self.values_off in (0, 0xFFFFFFFF):
             return out
@@ -178,20 +195,20 @@ class RegKey:
         if val is None:
             return default
         if isinstance(val, list):
-            return "; ".join(str(x) for x in val)
+            return plain("; ".join(str(x) for x in val))
         if isinstance(val, (bytes, bytearray)):
             return val.hex()
-        return str(val)
+        return plain(str(val))
     def class_name(self) -> str:
         if not self.class_len or self.class_off in (0, 0xFFFFFFFF):
             return ""
         cell = self.hive.cell(self.class_off)
         if cell is None:
             return ""
-        return decode_utf16(cell[:self.class_len] + b"\x00\x00")
+        return plain(decode_utf16(cell[:self.class_len] + b"\x00\x00"))
 
 class Hive:
-    """Tolerant random-access reader for."""
+    """Tolerant random-access reader for the regf format."""
     def __init__(self, data: bytes, source: str = "<memory>") -> None:
         self.data = data
         self.source = source
@@ -211,7 +228,7 @@ class Hive:
         self.file_format = _u32(b, 32)
         self.root_offset = _u32(b, 36)
         self.bins_size = _u32(b, 40)
-        self.embedded_name = decode_utf16(b[48:48 + 64] + b"\x00\x00")
+        self.embedded_name = plain(decode_utf16(b[48:48 + 64] + b"\x00\x00"))
         self.checksum = _u32(b, 508)
         self.checksum_calc = regf_checksum(b)
         self.dirty = self.seq1 != self.seq2
@@ -235,7 +252,7 @@ class Hive:
             self._anom_set.add(msg)
             self.anomalies.append(msg)
     def cell(self, offset: int) -> Optional[bytes]:
-        """Return the payload of the cell at."""
+        """Payload of the cell at an offset, None if it lies outside the file."""
         if offset in (0, 0xFFFFFFFF):
             return None
         pos = REGF_BASE_SIZE + offset
@@ -303,6 +320,8 @@ class Hive:
                 parts.append(seg[:take])
                 got += take
                 if got >= size or got >= limit:
+                    if got < size:
+                        self.anomaly(f"only {got:,} of {size:,} bytes of value '{v.name}' were read (setting max_value_bytes)")
                     break
             return b"".join(parts)[:size]
         if len(cell) < size:
@@ -347,7 +366,7 @@ class Hive:
         return None
 
     def open(self, path: str) -> Optional[RegKey]:
-        """Open a key by backslash path rela."""
+        """Open a key by its path below the root."""
         path = path.strip().strip("\\").replace("/", "\\")
         k: Optional[RegKey] = self.root()
         if not path:
@@ -378,7 +397,7 @@ class Hive:
 
     def walk(self, start: Optional[RegKey] = None, max_depth: int = 64,
              max_keys: int = MAX_WALK_KEYS) -> Iterator[Tuple[RegKey, int]]:
-        """Depth-first walk yielding (key, d."""
+        """Depth-first walk yielding (key, depth)."""
         root = start or self.root()
         stack: List[Tuple[RegKey, int]] = [(root, 0)]
         seen = set()
@@ -400,12 +419,11 @@ class Hive:
                     stack.append((c, d + 1))
 
     def scan_cells(self) -> Dict[str, Any]:
-        """Linear scan of every hbin; counts."""
+        """Linear scan of every hbin; counts cells and bytes."""
         d = self.data
         pos = REGF_BASE_SIZE
         counts: Dict[str, int] = {}
         free_bytes = alloc_bytes = bins = 0
-        deleted_nk = 0
         while pos + HBIN_HEADER_SIZE <= min(len(d), self.bins_end):
             if d[pos:pos + 4] != b"hbin":
                 self.anomaly(f"hbin signature missing at file offset 0x{pos:x}")
@@ -430,19 +448,17 @@ class Hive:
                     counts[tag] = counts.get(tag, 0) + 1
                 else:
                     free_bytes += csz
-                    if sig == b"nk":
-                        deleted_nk += 1
                 cpos += abs(csz)
             pos += size
         return {"hbins": bins, "cells": counts, "allocated": alloc_bytes,
-                "free": free_bytes, "deleted_nk_candidates": deleted_nk}
+                "free": free_bytes, "deleted_nk_candidates": len(self.recover_deleted_keys())}
 
-    def recover_deleted_keys(self, limit: int = 200) -> List[Dict[str, str]]:
+    def recover_deleted_keys(self) -> List[Dict[str, str]]:
         """Find nk records inside free cells."""
         out: List[Dict[str, str]] = []
         d = self.data
         pos = REGF_BASE_SIZE
-        while pos + HBIN_HEADER_SIZE <= min(len(d), self.bins_end) and len(out) < limit:
+        while pos + HBIN_HEADER_SIZE <= min(len(d), self.bins_end):
             if d[pos:pos + 4] != b"hbin":
                 break
             size = _u32(d, pos + 8)
@@ -450,21 +466,22 @@ class Hive:
                 break
             cpos = pos + HBIN_HEADER_SIZE
             end = min(pos + size, len(d))
-            while cpos + 4 <= end and len(out) < limit:
+            while cpos + 4 <= end:
                 csz = _i32(d, cpos)
                 if csz == 0 or abs(csz) > size:
                     break
-                if csz > 0 and d[cpos + 4:cpos + 6] == b"nk" and csz >= 80:
-                    nb = d[cpos + 4:cpos + csz]
-                    flags = _u16(nb, 2)
+                # freed neighbours are joined, so a record can lie anywhere in the free space
+                at = d.find(b"nk", cpos + 4, cpos + csz) if csz > 0 else -1
+                while at >= 0:
+                    nb = d[at:cpos + csz]
                     nlen = _u16(nb, 72)
+                    stamp = filetime_str(_u64(nb, 4))
                     raw = nb[76:76 + nlen]
-                    name = (raw.decode("latin-1", errors="replace") if flags & NK_COMP_NAME
-                            else decode_utf16(raw + b"\x00\x00"))
-                    if name and all(31 < ord(ch) < 0xFFFE for ch in name):
-                        out.append({"offset": "0x" + format(cpos - REGF_BASE_SIZE, "x"),
-                                    "name": name, "last_written": filetime_str(_u64(nb, 4)),
-                                    "values": str(_u32(nb, 36))})
+                    name = _name(raw, bool(_u16(nb, 2) & NK_COMP_NAME))
+                    if (at - 4 - cpos) % 8 == 0 and stamp and 0 < nlen == len(raw) and name.isprintable():
+                        out.append({"offset": "0x" + format(at - 4 - REGF_BASE_SIZE, "x"),
+                                    "name": name, "last_written": stamp, "values": str(_u32(nb, 36))})
+                    at = d.find(b"nk", at + 2, cpos + csz)
                 cpos += abs(csz)
             pos += size
         return out
@@ -486,7 +503,7 @@ def decode_value(vtype: int, raw: bytes) -> Any:
         if len(raw) % 2:
             raw = raw[:-1]
         s = raw.decode("utf-16-le", errors="replace")
-        return [p for p in s.split("\x00") if p]
+        return [x for x in s.split("\x00") if x]
     return bytes(raw)
 
 def hexdump(b: bytes, limit: int = 256, indent: str = "      ") -> str:
@@ -521,18 +538,21 @@ def value_to_text(vtype: int, raw: bytes, limit: int = 200) -> str:
         return txt
     else:
         txt = str(v)
-    txt = txt.replace("\r", "\\r").replace("\n", "\\n")
+    txt = plain(txt.replace("\r", "\\r").replace("\n", "\\n"))
     return txt if len(txt) <= limit else txt[:limit - 1] + "…"
 
 def load_hive(path: str) -> Hive:
-    p = Path(str(path).strip().strip("'\"")).expanduser()
+    p = Path(path).expanduser()
     if not p.exists():
         raise HiveError(f"file not found: {p}")
     if p.is_dir():
         raise HiveError(f"is a directory: {p}")
     try:
         with open(p, "rb") as fh:
+            if fh.read(4) != b"regf":
+                raise HiveError(f"{p}: missing 'regf' signature — not a Windows registry hive")
+            fh.seek(0)
             data = fh.read()
     except OSError as e:
-        raise HiveError(f"cannot read {p}: {e}")
-    return Hive(data, str(p))
+        raise HiveError(f"cannot read {p}: {e.strerror}")
+    return Hive(data, plain(str(p)))

@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+import os
 import subprocess
-import sys
 from pathlib import Path
 
 from .colours import C, color
 from .config import CONFIG, _APP_DIR
 from .ui import err, info, ok, warn
 
+# SAVE / EXPORT / CLIPBOARD
+
 def offer_save(result: str, default_name: str, ask_first: bool = True) -> None:
-    """Ask user where to save the result."""
+    """Ask user where to save the result with full path control."""
     print()
     if ask_first:
         save_r = input(color("  [»] Save to file? [y/N]: ", C.YELLOW)).strip().lower()
@@ -42,7 +44,7 @@ def offer_save(result: str, default_name: str, ask_first: bool = True) -> None:
             err("No path entered."); return
         custom_p = Path(custom).expanduser()
         if custom_p.suffix and not custom_p.is_dir():
-            _write_file(custom_p, result)
+            _write_asked(custom_p, result)
             return
         base_dir = custom_p
     else:
@@ -51,6 +53,10 @@ def offer_save(result: str, default_name: str, ask_first: bool = True) -> None:
     fname_r = input(color(f"  [»] Filename [{default_name}]: ", C.CYAN)).strip()
     fname   = fname_r if fname_r else default_name
     target  = base_dir / fname
+    _write_asked(target, result)
+
+def _write_asked(target: Path, result: str) -> None:
+    """Never replaces a file without a yes."""
     if target.exists():
         ow = input(color(f"  [!] File exists: {target}. Overwrite? [y/N]: ", C.ORANGE)).strip().lower()
         if ow != "y":
@@ -58,10 +64,16 @@ def offer_save(result: str, default_name: str, ask_first: bool = True) -> None:
             return
     _write_file(target, result)
 
+def write_private(target: Path, text: str) -> None:
+    """Hives name people and accounts: only for the owner."""
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
+        f.write(text)
+
 def _write_file(target: Path, result: str) -> bool:
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(str(result), encoding="utf-8")
+        write_private(target, str(result))
         ok(f"Saved → {color(str(target.resolve()), C.CYAN)}")
         info(f"Size: {target.stat().st_size:,} bytes")
         return True
@@ -77,33 +89,17 @@ def offer_clipboard(result: str) -> None:
     cp = input(color("  [»] Copy to clipboard? [y/N]: ", C.YELLOW)).strip().lower()
     if cp != "y":
         return
-    text = result
-    try:
-        if sys.platform == "darwin":
-            subprocess.run("pbcopy", input=text.encode(), check=True,
-                           capture_output=True, timeout=5)
-        elif sys.platform.startswith("linux"):
-            try:
-                subprocess.run(
-                    ["xclip", "-selection", "clipboard"],
-                    input=text.encode(), check=True, capture_output=True, timeout=5
-                )
-            except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                try:
-                    subprocess.run(
-                        ["xsel", "--clipboard", "--input"],
-                        input=text.encode(), check=True, capture_output=True, timeout=5
-                    )
-                except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                    subprocess.run(
-                        ["wl-copy"],
-                        input=text.encode(), check=True, capture_output=True, timeout=5
-                    )
-        elif sys.platform == "win32":
-            subprocess.run("clip", input=text.encode("utf-16-le"),
-                           check=True, shell=True, capture_output=True, timeout=5)
+    # a packaged program carries its own libraries, which other programs must not load
+    env = {k: v for k, v in os.environ.items() if k != "LD_LIBRARY_PATH"}
+    if "LD_LIBRARY_PATH_ORIG" in env:
+        env["LD_LIBRARY_PATH"] = env.pop("LD_LIBRARY_PATH_ORIG")
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+        try:
+            # it stays in the background and would keep a pipe open
+            subprocess.run(cmd, input=result.encode("utf-8", "replace"), check=True, timeout=5, env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            continue
         ok("Copied to clipboard.")
-    except subprocess.TimeoutExpired:
-        err("Clipboard timed out.")
-    except Exception as e:
-        err(f"Clipboard unavailable: {e}")
+        return
+    err("Clipboard unavailable (need wl-copy, xclip, or xsel).")

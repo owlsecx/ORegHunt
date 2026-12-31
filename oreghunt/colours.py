@@ -31,11 +31,12 @@ def color(text: str, *clrs: str) -> str:
     return "".join(clrs) + str(text) + C.RESET
 
 def _strip_ansi(s: str) -> str:
-    """Strip ANSI escape codes to get pr."""
+    """Text without ANSI codes, to get its printed length."""
     return re.sub(r"\033\[[0-9;]*m", "", s)
 
 def clear() -> None:
-    os.system("cls" if os.name == "nt" else "clear")
+    if sys.stdout.isatty():
+        print("\033[H\033[2J", end="", flush=True)
 
 def pause() -> None:
     input(color("\n[↩] Press Enter to return...", C.YELLOW))

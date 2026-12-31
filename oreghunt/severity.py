@@ -62,7 +62,11 @@ MITRE: Dict[str, Tuple[str, str]] = {
     "T1052.001": ("Exfiltration over USB", "Exfiltration"),
     "T1204.002": ("User Execution: Malicious File", "Execution"),
     "T1059":     ("Command and Scripting Interpreter", "Execution"),
-    "T1185":     ("Browser Session / History", "Collection"),
+    "T1204":     ("User Execution", "Execution"),
+    "T1176":     ("Browser Extensions", "Persistence"),
+    "T1546":     ("Event Triggered Execution", "Persistence"),
+    "T1547":     ("Boot or Logon Autostart Execution", "Persistence"),
+    "T1562":     ("Impair Defenses", "Defense Evasion"),
 }
 
 def finding(artifact: str, rule: str, severity: str, title: str,

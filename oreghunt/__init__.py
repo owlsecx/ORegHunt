@@ -3,9 +3,9 @@
 # and value decoder, plus forensic artifact extractors (autoruns, services,
 # Winlogon, IFEO, AppInit, LSA, USB, network, UserAssist, ShimCache, ShellBags,
 # RecentDocs, typed URLs, RDP, SAM users, LSA secrets) and a MITRE-mapped audit
-# rule engine, a timeline, and TXT/MD/JSON/CSV/SARIF export.
+# rule engine, a timeline, and TXT/MD/JSON/CSV/SARIF/HTML export.
 
-__version__ = "1.0"
+__version__ = "2.0.0"
 __author__  = "khaled.s.haddad"
 __website__ = "owlsec.org"
 __license__ = "GPL-3.0"

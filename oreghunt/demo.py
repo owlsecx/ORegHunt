@@ -13,7 +13,7 @@ from .severity import SEVERITIES, sev_label
 from .ui import err, info, ok, section
 
 def run_demo(verbose: bool = True) -> int:
-    """Build a synthetic hive, parse it,."""
+    """Build a synthetic hive, parse it and check what is found."""
     path = make_demo_hive()
     expected_misses: List[str] = []
     try:
@@ -78,8 +78,6 @@ def run_demo(verbose: bool = True) -> int:
             expected_misses.append("artifact-usb")
         if not arts.get("network"):
             expected_misses.append("artifact-network")
-        if not any("Demo App" in str(r.get("name", "")) for r in arts.get("software", [])):
-            pass
 
         findings = run_audit(hive, arts, min_severity="info")
         if verbose:

@@ -15,14 +15,14 @@ def _align(n: int, a: int = 8) -> int:
     return (n + (a - 1)) & ~(a - 1)
 
 class HiveBuilder:
-    """Minimal regf writer producing a v."""
+    """Minimal regf writer for the self-test."""
 
     def __init__(self) -> None:
         self.cells: List[bytes] = []
         self.size = HBIN_HEADER_SIZE
 
     def add(self, payload: bytes) -> int:
-        """Append an allocated cell; return ."""
+        """Append an allocated cell; return its offset."""
         off = self.size
         total = _align(4 + len(payload), 8)
         cell = struct.pack("<i", -(total)) + payload + b"\x00" * (total - 4 - len(payload))
